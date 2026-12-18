@@ -47,7 +47,7 @@ The wallpaper is built to stay out of the way:
   - the desktop is covered by windows,
   - the screen is locked, asleep, or showing the screen saver,
   - you pause it from the menu, or
-  - the desktop isn't the active app (Finder isn't frontmost). This is on by default; you can turn it off.
+  - optionally, whenever the desktop isn't the active app (Finder isn't frontmost). This is off by default; turn on **Animate Only When Desktop Is Active** in the menu.
 - Menu-bar options: Pause/Resume, **Animate Only When Desktop Is Active**, Frame Rate (15 / 20 / 30), **Open at Login**, Quit.
 
 You can also set Open at Login from the terminal:

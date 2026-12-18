@@ -22,7 +22,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Animate only while the desktop (Finder) is the active app; otherwise hold the current frame.
     private var onlyWhenFocused: Bool {
-        get { defaults.object(forKey: "onlyWhenFocused") as? Bool ?? true }
+        get { defaults.object(forKey: "onlyWhenFocused") as? Bool ?? false }
         set { defaults.set(newValue, forKey: "onlyWhenFocused") }
     }
 
