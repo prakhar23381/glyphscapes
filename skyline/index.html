@@ -1,0 +1,929 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skyline — ASCII cyberpunk Toronto</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { position: fixed; left: 0; top: 0; display: block; }
+  #hud { position: fixed; left: 12px; bottom: 10px; font: 11px ui-monospace, Menlo, monospace;
+         color: #6cf; opacity: .75; display: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<script>
+"use strict";
+// ---------- settings (URL: ?cell=6&seed=7&t=0&crt=0&hud=1) ----------
+const Q    = new URLSearchParams(location.search);
+const SEED = Q.has("seed") ? +Q.get("seed") : 7;
+const CELL = +Q.get("cell") || 0;
+const CRT  = Q.get("crt") !== "0";
+const HUD  = Q.get("hud") === "1";
+const T    = +Q.get("t") || 0;
+const SMOG = Q.has("smog") ? +Q.get("smog") : 1;   // haze strength multiplier
+let   FPS   = +Q.get("fps") || 24;
+const SPEED = +Q.get("speed") || 3;   // default 3x (chosen by the user)
+const STILL = Q.has("still") ? +Q.get("still") : null;      // render one frame at t = STILL seconds and stop
+// quiet zone for desktop widgets (CSS px from the top-left): 2x2 small widgets + one medium below. ?widgets=0 turns it off
+const WIDGETS = Q.get("widgets") !== "0";
+const [WZW, WZH] = (Q.get("wz") || "420x600").split("x").map(Number);
+
+// ---------- seeded random + simplex noise ----------
+function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const perm = new Uint8Array(512);
+(() => {
+  const R = mulberry(SEED * 7919 + 3), p = Array.from({ length: 256 }, (_, i) => i);
+  for (let i = 255; i > 0; i--) { const j = (R() * (i + 1)) | 0; [p[i], p[j]] = [p[j], p[i]]; }
+  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+})();
+const GR = new Float32Array([1,1,0,-1,1,0,1,-1,0,-1,-1,0,1,0,1,-1,0,1,1,0,-1,-1,0,-1,0,1,1,0,-1,1,0,1,-1,0,-1,-1]);
+function noise3(x, y, z) {
+  const s = (x + y + z) / 3, i = Math.floor(x + s), j = Math.floor(y + s), k = Math.floor(z + s);
+  const t = (i + j + k) / 6, x0 = x - (i - t), y0 = y - (j - t), z0 = z - (k - t);
+  let i1, j1, k1, i2, j2, k2;
+  if (x0 >= y0) { if (y0 >= z0) { i1=1;j1=0;k1=0;i2=1;j2=1;k2=0; } else if (x0 >= z0) { i1=1;j1=0;k1=0;i2=1;j2=0;k2=1; } else { i1=0;j1=0;k1=1;i2=1;j2=0;k2=1; } }
+  else { if (y0 < z0) { i1=0;j1=0;k1=1;i2=0;j2=1;k2=1; } else if (x0 < z0) { i1=0;j1=1;k1=0;i2=0;j2=1;k2=1; } else { i1=0;j1=1;k1=0;i2=1;j2=1;k2=0; } }
+  const G = 1 / 6;
+  const x1 = x0 - i1 + G, y1 = y0 - j1 + G, z1 = z0 - k1 + G, x2 = x0 - i2 + 2*G, y2 = y0 - j2 + 2*G, z2 = z0 - k2 + 2*G, x3 = x0 - 0.5, y3 = y0 - 0.5, z3 = z0 - 0.5;
+  const ii = i & 255, jj = j & 255, kk = k & 255;
+  let n = 0, tt, g;
+  tt = 0.6 - x0*x0 - y0*y0 - z0*z0; if (tt > 0) { g = (perm[ii + perm[jj + perm[kk]]] % 12) * 3; tt *= tt; n += tt*tt*(GR[g]*x0 + GR[g+1]*y0 + GR[g+2]*z0); }
+  tt = 0.6 - x1*x1 - y1*y1 - z1*z1; if (tt > 0) { g = (perm[ii+i1 + perm[jj+j1 + perm[kk+k1]]] % 12) * 3; tt *= tt; n += tt*tt*(GR[g]*x1 + GR[g+1]*y1 + GR[g+2]*z1); }
+  tt = 0.6 - x2*x2 - y2*y2 - z2*z2; if (tt > 0) { g = (perm[ii+i2 + perm[jj+j2 + perm[kk+k2]]] % 12) * 3; tt *= tt; n += tt*tt*(GR[g]*x2 + GR[g+1]*y2 + GR[g+2]*z2); }
+  tt = 0.6 - x3*x3 - y3*y3 - z3*z3; if (tt > 0) { g = (perm[ii+1 + perm[jj+1 + perm[kk+1]]] % 12) * 3; tt *= tt; n += tt*tt*(GR[g]*x3 + GR[g+1]*y3 + GR[g+2]*z3); }
+  return 32 * n;
+}
+const fbm = (x, y, z) => 0.55 * noise3(x, y, z) + 0.3 * noise3(x * 2.1 + 17, y * 2.1 - 9, z) + 0.15 * noise3(x * 4.3 - 5, y * 4.3 + 3, z);
+function hash(x, y, z) {
+  let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(z | 0, 1274126177) + SEED * 977) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1103515245); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const smooth = (a, b, v) => { const u = clamp01((v - a) / (b - a)); return u * u * (3 - 2 * u); };
+const mix = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+function ramp(stops, v) {
+  if (v <= stops[0][0]) return stops[0][1];
+  for (let i = 1; i < stops.length; i++) if (v <= stops[i][0]) {
+    const [a, ca] = stops[i - 1], [b, cb] = stops[i]; return mix(ca, cb, (v - a) / (b - a));
+  }
+  return stops[stops.length - 1][1];
+}
+
+// ---------- glyphs & colours ----------
+const ALL = " .,:;'`-_=~+*^|/\\!il()[]<>#%&$@oO0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const CI = {}; [...ALL].forEach((c, i) => (CI[c] = i));
+const NEON = {
+  cyan: [0.25, 0.95, 1.0], magenta: [1.0, 0.18, 0.72], violet: [0.62, 0.38, 1.0],
+  amber: [1.0, 0.62, 0.18], green: [0.35, 1.0, 0.6], red: [1.0, 0.16, 0.22], white: [0.9, 0.92, 1.0],
+};
+const NEON_LIST = ["cyan", "magenta", "magenta", "violet", "cyan", "amber", "red", "green"];
+const WIN = [[1.0, 0.7, 0.38], [0.55, 0.8, 1.0], [1.0, 0.45, 0.78], [0.86, 0.88, 1.0]];
+const SKY = [[0, [0.010, 0.005, 0.026]], [0.25, [0.030, 0.012, 0.065]], [0.5, [0.11, 0.032, 0.16]],
+             [0.66, [0.25, 0.065, 0.25]], [0.76, [0.40, 0.10, 0.30]], [0.82, [0.42, 0.12, 0.28]]];
+const WORDS = ["YONGE", "QUEEN", "SPADINA", "DUNDAS", "BLOOR", "KING", "6IX", "HYDRO", "LAKESHORE",
+               "OPEN 24H", "RAMEN", "HOTEL", "NORTH", "ONTARIO", "BATHURST", "HARBOUR", "UNION"];
+
+// ---------- scene layout (all in screen heights; y = 0 at top) ----------
+const BASE = 0.79, WATER = 0.805, HW_TOP = 0.728, HW_BOT = 0.770;
+const FOGL = [0.8, 0.55, 0.3, 0.1, 0.03].map(f => Math.min(0.95, f * SMOG));   // haze per depth layer (0 = farthest): near layers stay nearly clear
+const LB   = [0.40, 0.55, 0.72, 0.9, 1.0];     // brightness of lights per layer
+// window rhythms (column pitch, row pitch) per layer: each building picks one, so the pattern changes at every building edge
+const RHYTHM = [[[1, 1], [1, 2]], [[1, 1], [1, 2], [2, 1]], [[1, 1], [2, 1], [1, 2], [2, 2]],
+                [[1, 1], [2, 1], [1, 2], [2, 2], [3, 1]], [[3, 2], [2, 2], [3, 1]]];
+// wall materials: [lit face, shaded face]
+const WALLS = [[[0.30, 0.42, 0.78], [0.50, 0.26, 0.55]], [[0.22, 0.55, 0.62], [0.20, 0.30, 0.45]],
+               [[0.62, 0.34, 0.58], [0.38, 0.20, 0.42]], [[0.45, 0.46, 0.60], [0.28, 0.27, 0.40]],
+               [[0.42, 0.30, 0.85], [0.30, 0.18, 0.55]], [[0.70, 0.45, 0.42], [0.42, 0.22, 0.32]]];
+const CLOUD_COVER = [1, 1, 0.75, 0.55, 0.1];
+const TH = 0.735;                              // CN Tower height
+let AW, CNX, WZX = 0, WZY = 0, B = [], SIGNS = [];
+const wzMask = (X, Y) => WIDGETS ? smooth(WZX + 0.06, WZX - 0.01, X) * smooth(WZY + 0.06, WZY - 0.01, Y) : 0;
+
+function genScene() {
+  const R = mulberry(SEED * 9973 + 1);
+  const pick = a => a[(R() * a.length) | 0];
+  B = [];
+  const mk = (L, x0, w, h, o = {}) => {
+    const b = { L, x0, x1: x0 + w, h, top: (o.base ?? BASE) - h, base: BASE, id: B.length,
+      lit: 0.12 + 0.38 * R(), warm: R(), roof: "flat", dir: R() < 0.5, seed: R() * 1000,
+      corner: 0.3 + 0.4 * R(), ant: R() < 0.35, antU: 0.2 + 0.6 * R(), antH: 0.015 + 0.04 * R(),
+      edge: 0, edgeC: pick(NEON_LIST), edgeC2: pick(NEON_LIST), facade: 0, facadeC: pick(NEON_LIST), roofNeon: R() < 0.25, bands: 0,
+      tone: 0.55 + 0.9 * R(), wall: pick(WALLS), grain: 0.5 + 1.0 * R(), gsparse: pick([0, 0, 0.12, 0.3, 0.5]), rhythm: pick(RHYTHM[L]), fogJ: (R() - 0.5) * 0.16 };
+    Object.assign(b, o);
+    if (WIDGETS && L < 4 && b.x0 < WZX + 0.05) {            // keep the widget area clear: nothing rises into it
+      const hmax = BASE - WZY - 0.02 + 0.6 * Math.max(0, b.x0 - WZX);
+      if (h > hmax) { h = Math.max(0.05, hmax); b.h = h; }
+      b.ant = false; if (b.roof === "spire") b.roof = "flat";
+    }
+    b.rank = L + 0.05 * (1 - Math.min(1, b.h));   // shorter buildings sit slightly in front of taller ones in the same layer
+    b.top = b.base - h;
+    B.push(b); return b;
+  };
+  CNX = AW * 0.62;
+  // L0: hazy megastructures, stepped and enormous
+  for (let x = -0.15; x < AW + 0.1;) {
+    const w = 0.16 + 0.24 * R();
+    mk(0, x, w, 0.42 + 0.3 * R(), { roof: pick(["tier", "tier", "flat", "spire"]), lit: 0.05, bands: 4 + ((R() * 4) | 0), ant: R() < 0.6, antH: 0.03 + 0.05 * R() });
+    x += w * (0.55 + 0.45 * R());
+  }
+  // L1 + L2: dense city, taller toward downtown
+  for (const [L, wMin, wR, gap, hMin, hR] of [[1, 0.014, 0.03, 0.008, 0.12, 0.32], [2, 0.025, 0.05, 0.02, 0.1, 0.30]]) {
+    for (let x = -0.03; x < AW + 0.03;) {
+      const w = wMin + wR * R(), dc = Math.abs((x + w / 2) / AW - 0.47);
+      const h = (hMin + hR * R() ** 1.5) * (1 + 0.6 * (1 - smooth(0.05, 0.42, dc)));
+      mk(L, x, w, h, { roof: pick(["flat", "flat", "slant", "tier", "spire", "crown"]),
+        edge: R() < (L === 1 ? 0.04 : 0.07) ? 1 + ((R() * 2) | 0) : 0, bands: L === 2 && R() < 0.15 ? 3 : 0 });
+      x += w + gap * R();
+    }
+  }
+  // L3: downtown hero cluster (hand placed), then the dome beside the tower
+  const DT = [[0.17, 0.045, 0.34, "slant"], [0.215, 0.05, 0.43, "flat"], [0.262, 0.038, 0.57, "spire"], [0.30, 0.056, 0.49, "tier"],
+              [0.345, 0.042, 0.66, "crown"], [0.385, 0.062, 0.46, "flat"], [0.43, 0.036, 0.60, "slant"], [0.466, 0.052, 0.40, "tier"],
+              [0.505, 0.042, 0.53, "flat"], [0.545, 0.03, 0.32, "flat"], [0.765, 0.04, 0.31, "slant"], [0.81, 0.052, 0.44, "crown"], [0.86, 0.036, 0.37, "spire"]];
+  for (const [fx, w, h, roof] of DT) if (!WIDGETS || fx * AW > WZX + 0.02) mk(3, fx * AW, w * 1.4, h, { roof, edge: R() < 0.35 ? 1 + ((R() * 3) | 0) : 0, roofNeon: R() < 0.5, lit: 0.2 + 0.35 * R(), facade: R() < 0.3 ? 1 : 0 });
+  if (WIDGETS) {                                  // low lit blocks under the widgets: the city carries on, nothing rises into them
+    for (let x = -0.02; x < WZX + 0.04;) {
+      const w = 0.025 + 0.04 * R(), hmax = BASE - WZY - 0.02, hmin = Math.min(hmax, BASE - HW_TOP + 0.03);   // rise clear of the highway
+      mk(3, x, w, hmin + (hmax - hmin) * R() ** 0.7, { roof: pick(["flat", "flat", "slant", "crown"]), lit: 0.18 + 0.25 * R(),
+        roofNeon: R() < 0.3, edge: R() < 0.2 ? 1 + ((R() * 2) | 0) : 0 });
+      x += w + 0.008 * R();
+    }
+  }
+  mk(3, AW * 0.655, 0.13, 0.072, { roof: "dome", ant: false, edge: 0, lit: 0.0, roofNeon: true, edgeC: "cyan" });
+  // L4: dark foreground towers at the edges, cropped by the top of the screen
+  if (!WIDGETS) mk(4, -0.035, 0.15, 1.0, { base: WATER, roof: "flat", ant: false, edge: 2, edgeC: "magenta", lit: 0.22, corner: 0.85 });
+  mk(4, AW - 0.115, 0.16, 1.0, { base: WATER, roof: "flat", ant: false, edge: 1, edgeC: "cyan", lit: 0.18, corner: 0.18 });
+}
+
+function roofY(b, u) {
+  const t = b.top;
+  switch (b.roof) {
+    case "slant": return t + (b.dir ? u : 1 - u) * Math.min(0.045, b.h * 0.12);
+    case "spire": { const d = Math.abs(u - 0.5); return d < 0.1 ? t - 0.06 * (1 - d / 0.1) : t + 0.01; }
+    case "tier": { const d = Math.abs(u - 0.5); return d > 0.36 ? t + 0.2 * b.h : d > 0.21 ? t + 0.09 * b.h : t; }
+    case "crown": return t + ((u * 7) | 0) % 2 * 0.008;
+    case "dome": { const q = 2 * u - 1; return b.base - 0.032 - 0.04 * Math.sqrt(Math.max(0, 1 - q * q)); }
+    default: return t;
+  }
+}
+
+// ---------- WebGL renderer: per-cell glyph+colour, smooth background, blurred glow ----------
+const cv = document.getElementById("c");
+const gl = cv.getContext("webgl", { antialias: false, preserveDrawingBuffer: false, powerPreference: "low-power" });
+const hud = document.getElementById("hud"); if (HUD) hud.style.display = "block";
+addEventListener("error", e => { hud.style.display = "block"; hud.textContent = "error: " + e.message + " @" + e.lineno; });
+
+const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
+const FS = `precision highp float;
+uniform sampler2D uFg, uBg, uBgS, uGlow, uAtlas;
+vec3 glowAt(vec2 uv) { return texture2D(uGlow, uv).rgb * 2.0; }
+uniform vec2 uGrid, uCell, uRes; uniform float uNG, uCrt;
+void main(){
+  vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 cell = floor(fc / uCell), local = (fc - cell * uCell) / uCell;
+  vec4 fg = texture2D(uFg, (cell + 0.5) / uGrid);
+  float g = floor(fg.a * 255.0 + 0.5);
+  float a = texture2D(uAtlas, vec2((g + local.x) / uNG, local.y)).a;
+  vec2 suv = fc / (uCell * uGrid);
+  vec2 cen = suv - 0.5;
+  vec2 ab = cen * 0.004 * uCrt;                       // slight colour split toward the edges
+  vec3 gw = vec3(glowAt(suv + ab).r, glowAt(suv).g, glowAt(suv - ab).b);
+  vec4 bn = texture2D(uBg, (cell + 0.5) / uGrid);                 // crisp per cell for solid things
+  vec3 bg = bn.a > 0.5 ? bn.rgb : texture2D(uBgS, suv).rgb;       // smooth for sky and water
+  vec3 col = bg + fg.rgb * a + gw;
+  col *= 1.0 - 0.45 * smoothstep(0.35, 0.95, length(cen * vec2(uRes.x / uRes.y, 1.0)) / 1.1);
+  if (uCrt > 0.5) col *= 0.94 + 0.06 * sin(fc.y * 1.5708);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.bindAttribLocation(prog, 0, "p");
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+function tex(unit, name, filter) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.uniform1i(U(name), unit); return t;
+}
+const tBgS = tex(4, "uBgS", gl.LINEAR);
+const tFg = tex(0, "uFg", gl.NEAREST), tBg = tex(1, "uBg", gl.NEAREST), tAtlas = tex(3, "uAtlas", gl.NEAREST);
+const tGlow = tex(5, "uGlow", gl.LINEAR);
+
+// ---------- glow on the GPU: separable gaussian blur of the per-cell light texture, at cell resolution ----------
+const BFS = `precision highp float;
+uniform sampler2D uSrc, uAdd; uniform vec2 uStep, uSize; uniform float uSigma, uAddK, uK;
+void main(){
+  vec2 uv = gl_FragCoord.xy / uSize;
+  vec3 acc = vec3(0.0); float ws = 0.0;
+  for (int k = -24; k <= 24; k++) {
+    float f = float(k); if (abs(f) > uSigma * 3.0) continue;
+    float w = exp(-f * f / (2.0 * uSigma * uSigma));
+    acc += texture2D(uSrc, uv + uStep * f).rgb * w; ws += w;
+  }
+  gl_FragColor = vec4(acc / ws * uK + texture2D(uAdd, uv).rgb * uAddK, 1.0);   // last pass folds the tight halo into the wide bloom
+}`;
+const bprog = gl.createProgram();
+gl.attachShader(bprog, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(bprog, shader(gl.FRAGMENT_SHADER, BFS));
+gl.bindAttribLocation(bprog, 0, "p"); gl.linkProgram(bprog);
+const BU = n => gl.getUniformLocation(bprog, n);
+function rawTex(filter) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const tEm = rawTex(gl.LINEAR), tTmpS = rawTex(gl.LINEAR), tGlowS = rawTex(gl.LINEAR), tTmpW = rawTex(gl.LINEAR), fbo = gl.createFramebuffer();
+let EMB;
+function sizeGlow() {
+  for (const t of [tEm, tTmpS, tTmpW, tGlowS, tGlow]) {
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  }
+  EMB = new Uint8Array(n * 4);
+}
+function blurPass(src, dst, dx, dy, sigma, k = 1, add = null, addK = 0) {
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst, 0);
+  gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, src);
+  gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, add || src);
+  gl.uniform2f(BU("uStep"), dx, dy); gl.uniform1f(BU("uSigma"), sigma); gl.uniform1f(BU("uK"), k); gl.uniform1f(BU("uAddK"), addK);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+function gpuGlow() {
+  for (let i = 0, k = 0; i < n * 3; i += 3, k += 4) {     // lights -> bytes (stored at 1/1.5 scale)
+    EMB[k] = Math.min(255, EM[i] * 170); EMB[k + 1] = Math.min(255, EM[i + 1] * 170); EMB[k + 2] = Math.min(255, EM[i + 2] * 170);
+  }
+  gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, tEm);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, EMB);
+  gl.useProgram(bprog); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, cols, rows);
+  gl.uniform1i(BU("uSrc"), 7); gl.uniform1i(BU("uAdd"), 6); gl.uniform2f(BU("uSize"), cols, rows);
+  blurPass(tEm, tTmpS, 1 / cols, 0, 2.0); blurPass(tTmpS, tGlowS, 0, 1 / rows, 2.0);   // tight halo
+  blurPass(tEm, tTmpW, 1 / cols, 0, 7.7);                                               // wide bloom, then fold in the halo:
+  blurPass(tTmpW, tGlow, 0, 1 / rows, 7.7, 1.1 * 1.5 / 2.0, tGlowS, 2.2 * 1.5 / 2.0);  // glow = (halo*2.2 + bloom*1.1)*1.5, stored /2
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cv.width, cv.height); gl.useProgram(prog);
+}
+function upload(unit, t, w, h, data) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data); }
+
+let W, H, dpr, cw, ch, cols, rows, n, VV, FG, BG, EM, TOP, ROOF, BID;
+
+function setup() {
+  dpr = Math.max(1, Math.round(devicePixelRatio || 1));
+  W = innerWidth; H = innerHeight; AW = W / H; WZX = WZW / H; WZY = WZH / H;
+  cw = CELL || Math.max(5, Math.round(W / 250)); ch = Math.round(cw * 1.5);
+  const cwp = cw * dpr, chp = ch * dpr;
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / ch); n = cols * rows;
+  cv.width = cols * cwp; cv.height = rows * chp;
+  cv.style.width = cols * cw + "px"; cv.style.height = rows * ch + "px";
+  gl.viewport(0, 0, cv.width, cv.height);
+
+  // glyph atlas: one row of white glyphs
+  const at = document.createElement("canvas"); at.width = ALL.length * cwp; at.height = chp;
+  const a = at.getContext("2d");
+  a.font = `500 ${Math.round(ch * 0.8 * dpr)}px ui-monospace, Menlo, Monaco, monospace`;
+  a.textAlign = "center"; a.textBaseline = "middle"; a.fillStyle = "#fff";
+  for (let k = 1; k < ALL.length; k++) a.fillText(ALL[k], k * cwp + cwp / 2, chp / 2 + dpr * 0.5);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, tAtlas);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, at);
+  gl.uniform2f(U("uGrid"), cols, rows); gl.uniform2f(U("uCell"), cwp, chp);
+  gl.uniform2f(U("uRes"), cv.width, cv.height); gl.uniform1f(U("uNG"), ALL.length); gl.uniform1f(U("uCrt"), CRT ? 1 : 0);
+
+  FG = new Uint8Array(n * 4); BG = new Uint8Array(n * 4);
+  EM = new Float32Array(n * 3); VV = new Float32Array(n);
+  sizeGlow();
+  genScene(); buildColumns(); buildSigns();
+}
+
+// per layer, per column: top of whatever stands there (min = tallest wins), roof line, building id
+function buildColumns() {
+  TOP = []; ROOF = []; BID = [];
+  for (let L = 0; L < 5; L++) { TOP.push(new Float32Array(cols).fill(9)); ROOF.push(new Float32Array(cols).fill(9)); BID.push(new Int16Array(cols).fill(-1)); }
+  for (const b of B) {
+    b.cs = Math.ceil(b.x0 * H / cw - 0.5); b.nc = Math.ceil(b.x1 * H / cw - 0.5) - b.cs;
+    b.rb = Math.floor(b.base * H / ch);
+    const antCol = Math.round((b.x0 + (b.x1 - b.x0) * b.antU) * H / cw - 0.5);
+    for (let c = Math.max(0, b.cs); c < Math.min(cols, b.cs + b.nc); c++) {
+      const X = (c + 0.5) * cw / H, u = (X - b.x0) / (b.x1 - b.x0), r = roofY(b, u);
+      const t = b.ant && c === antCol ? r - b.antH : r;
+      if (t < TOP[b.L][c]) { TOP[b.L][c] = t; ROOF[b.L][c] = r; BID[b.L][c] = b.id; }
+    }
+  }
+}
+
+// neon sign panels: glowing filled rectangles (no frames, no outlines), stored per cell as brightness + colour
+let SV, SC, SB;
+function buildSigns() {
+  const R = mulberry(SEED * 31 + 5);
+  SV = new Float32Array(n); SC = new Float32Array(n * 3); SB = new Int16Array(n).fill(-1);
+  const panel = (c0, r0, w, h, col, b, vertical) => {
+    const ph = R() * 10;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const c = c0 + x, r = r0 + y; if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+      const i = r * cols + c;
+      const ex = Math.min(x + 0.5, w - x - 0.5) / (w / 2), ey = Math.min(y + 0.5, h - y - 0.5) / (h / 2);
+      const edge = smooth(0, 0.6, Math.min(ex, ey));                     // soft falloff toward the panel border
+      const pat = 0.5 + 0.5 * noise3((vertical ? y : x) * 0.9 + ph, (vertical ? x : y) * 0.9, ph); // blocky "lettering" in brightness only
+      SV[i] = (0.4 + 0.55 * smooth(0.3, 0.7, pat)) * (0.45 + 0.55 * edge);
+      SC.set(col, i * 3); SB[i] = b.id;
+    }
+  };
+  for (const b of B) {
+    if (b.L < 2 || b.nc < 4) continue;
+    const chance = b.L === 4 ? 1 : b.L === 3 ? 0.55 : 0.2;
+    if (R() > chance) continue;
+    const col = NEON[NEON_LIST[(R() * NEON_LIST.length) | 0]];
+    const rt = Math.floor(b.top * H / ch), span = b.rb - rt;
+    if (b.L === 4) {
+      const c = b.edge === 2 ? b.cs + b.nc - 7 : b.cs + 3;
+      panel(c, Math.floor(rows * (0.22 + 0.1 * R())), 4, Math.floor(rows * 0.2), col, b, true);
+      continue;
+    }
+    if (R() < 0.6) {                                   // vertical blade sign
+      const h = Math.max(4, Math.floor(span * (0.15 + 0.2 * R()))), w = b.L === 3 ? 2 : 1;
+      if (h + 4 > span) continue;
+      panel(b.cs + 1 + ((R() * Math.max(1, b.nc - w - 1)) | 0), rt + 2 + ((R() * Math.max(1, span * 0.5 - h)) | 0), w, h, col, b, true);
+    } else {                                           // horizontal billboard
+      const w = Math.max(3, Math.floor(b.nc * (0.5 + 0.4 * R()))), h = b.L === 3 ? 3 : 2;
+      panel(b.cs + ((b.nc - w) >> 1), rt + 2 + ((R() * span * 0.4) | 0), w, h, col, b, false);
+    }
+  }
+  const lt = B.find(b => b.L === 4);
+  if (lt) panel(lt.cs + 2, Math.floor(rows * 0.56), Math.max(6, lt.nc - 6), 3, NEON.cyan, lt, false);
+}
+
+// ---------- atmosphere ----------
+function skyCol(X, Y) {
+  let c = ramp(SKY, Y);
+  const hz = smooth(0.35, 0.8, Y);
+  c = add(c, mul([0.0, 0.07, 0.10], Math.exp(-(((X - CNX) / 0.28) ** 2)) * hz));          // cyan bloom around the tower
+  c = add(c, mul([0.10, 0.02, 0.07], Math.exp(-(((X - AW * 0.36) / 0.35) ** 2)) * hz));    // magenta over downtown
+  return c;
+}
+function cloud(X, Y) {   // low ceiling that swallows the tallest tops, plus thin high streaks
+  if (Y < 0.08 || Y > 0.42) return 0;
+  const yc = 0.235 + 0.05 * noise3(X * 0.9, 2.5, 7), th = 0.045 + 0.03 * (0.5 + 0.5 * noise3(X * 1.3, 4.5, 9));
+  const band = Math.exp(-(((Y - yc) / th) ** 2));
+  if (band < 0.02) return 0;
+  const w = 0.25 * noise3(X * 2.5, Y * 8, 13);
+  const f = 0.5 + 0.5 * fbm(X * 2.2 + w - T * 0.01, Y * 9 + w, 3.3 + T * 0.004);
+  return clamp01(band * smooth(0.42, 0.75, f) * 1.4);
+}
+function cloudCol(X, Y) {
+  const under = smooth(0.17, 0.3, Y), cy = smooth(0.15, 0, Math.abs(X - CNX)) * 0.7 + 0.3 * (0.5 + 0.5 * noise3(X * 2, Y * 3, 21));
+  return mul(mix([0.30, 0.06, 0.26], [0.06, 0.20, 0.30], cy), 0.35 + 0.75 * under);
+}
+const BEAMS = WIDGETS ? [[0.34, 0.16], [0.47, -0.2], [0.83, 0.12]] : [[0.12, 0.28], [0.45, -0.22], [0.83, 0.12]];  // [x fraction, angle from vertical]
+function beams(X, Y) {
+  let s = 0;
+  for (const [fx, a] of BEAMS) {
+    const ox = fx * AW, dx = Math.sin(a), dy = -Math.cos(a), px = X - ox, py = Y - BASE;
+    const along = px * dx + py * dy; if (along < 0) continue;
+    const perp = Math.abs(px * dy - py * dx), w = 0.003 + 0.028 * along;
+    s += Math.exp(-((perp / w) ** 2)) * Math.exp(-along / 0.8) * smooth(0, 0.15, along);
+  }
+  return s;
+}
+
+// ---------- shading: every cell is a brightness v + a colour; v picks the glyph from a density ramp ----------
+const RAMP = " .:~+=*ox08%@";
+const RI = [...RAMP].map(ch_ => CI[ch_]);
+let gch, gfg, gbg, gem, CC = 0, CR = 0;
+const Z = [0, 0, 0];
+let gv = 0, gsoft = 0;
+function set(chr, fg, bg, em) { gch = chr; gfg = fg; gbg = bg; gem = em; }
+// sparse > 0 thins out dim cells (like the open sea in ascii-waves) so low values read as texture, not a wall of dots
+function emit(v, col, bg, em, sparse = 0, cap = RI.length - 1, bright = -1) {
+  v = clamp01(v);
+  let chr = 0;
+  if (v > 0.03 && (!sparse || hash(CC, CR, 1) < sparse + v * 2.2)) {
+    const j = (hash(CC, CR, 2) - 0.5) * 1.6;
+    chr = RI[Math.max(1, Math.min(cap, Math.round(v * (RI.length - 1) + j)))];
+  }
+  set(chr, mul(col, bright >= 0 ? bright : 0.22 + 0.9 * v), bg, em); gv = chr ? v : 0;
+}
+
+function shadeSky(X, Y) {
+  const wm = wzMask(X, Y);
+  let bg = skyCol(X, Y), col = mul(bg, 2.6), em = Z;
+  let v = 0.07 * smooth(0.5, 0.9, 0.5 + 0.5 * fbm(X * 3 + 4, Y * 10, 1.7)) * (1 - 0.8 * wm);   // smog grain
+  const cd = cloud(X, Y) * (1 - 0.9 * wm);
+  if (cd > 0.02) {
+    const cc = cloudCol(X, Y);
+    bg = mix(bg, cc, cd * 0.85); col = mix(col, mul(cc, 2.2), cd);
+    v += cd * (0.08 + 0.22 * smooth(0.17, 0.3, Y)) * (0.6 + 0.8 * (0.5 + 0.5 * noise3(X * 8, Y * 24, 4)));
+    em = mul(cc, 0.05 * cd);
+  }
+  const sb = beams(X, Y);
+  if (sb > 0.03) {
+    const k = sb * (0.6 + 2.2 * cd), bc = [0.55, 0.6, 1.0];
+    bg = add(bg, mul(bc, 0.09 * k)); em = add(em, mul(bc, 0.05 * k));
+    col = mix(col, bc, clamp01(k)); v += 0.22 * k;
+  }
+  if (Y < 0.45 && wm < 0.05 && hash(CC, CR, 9) > 0.9993) {                         // far-off aircraft, blinking
+    gdyn = 4; gkey = CC * 131 + CR;
+    if (DMODE !== 1) { v = 0.55; col = NEON.red; em = [0.25, 0.03, 0.05]; } else { v = 0.1; col = [0.4, 0.08, 0.12]; }
+  }
+  bg = mul(bg, 1 - 0.45 * wm);
+  emit(v, col, bg, em, 0.03, 6);
+}
+
+let FOGJ = 0;
+function fogged(L, X, Y, v, col, bg, em, cover, sparse, cap, bright = -1) {
+  const fc = mul(skyCol(X, Y), 0.82);
+  const f = clamp01(FOGL[L] + FOGJ * SMOG + (1 - FOGL[L]) * [0.25, 0.15, 0.06, 0.02, 0][L] * SMOG * smooth(0.6, 0.79, Y));  // ground smog mostly on far layers
+  col = mix(col, mul(fc, 2.4), f * 0.7); bg = mix(bg, fc, L >= 2 ? f * 0.8 : f); em = mul(em, 1 - f * 0.6);
+  v *= 1 - 0.55 * f;
+  const cd = cloud(X, Y) * cover;
+  if (cd > 0.02) {
+    const cc = cloudCol(X, Y);
+    col = mix(col, mul(cc, 2.2), cd); bg = mix(bg, cc, cd * 0.9); em = mul(em, 1 - 0.5 * cd);
+    v = v * (1 - cd) + cd * (0.12 + 0.2 * (0.5 + 0.5 * noise3(X * 8, Y * 24, 4)));
+    if (bright >= 0) bright *= 1 - 0.7 * cd;
+  }
+  if (bright >= 0) bright *= 1 - 0.5 * f;
+  emit(v, col, bg, em, sparse, cap, bright);
+}
+
+function shadeBuilding(b, X, Y, c, r) {
+  const L = b.L, cellY = ch / H, roof = ROOF[L][c];
+  const u = (X - b.x0) / (b.x1 - b.x0), above = b.base - Y;
+  const lc = c - b.cs, lr = b.rb - r, nc = b.nc;
+  const lit = u < b.corner;                                              // left face catches cyan, right face magenta
+  const under = Math.exp(-above / 0.09);                                 // street neon from below
+  const vert = 1 - (Y - b.top) / Math.max(0.05, b.base - b.top);            // 1 at the roof, 0 at the base
+  const wc0 = lit ? b.wall[0] : b.wall[1], tone = b.tone;
+  const under2 = Math.exp(-above / 0.05);
+  let bg = add(mul(wc0, (lit ? 0.13 : 0.03) * tone), mul([0.2, 0.04, 0.14], under2));   // lit face vs shaded face: reads as a block
+  let col = mix(wc0, [1.0, 0.35, 0.7], under2);
+  let v = ((lit ? 0.13 : 0.05) * tone * b.grain + 0.25 * under2 + 0.04 * vert);         // wall grain: own density per building
+  let em = Z, sparse = L === 0 ? 0.35 : L === 1 ? 0.6 : lit ? b.gsparse : 0.25 + b.gsparse, cap = 4, bright = -1;
+  bg = mul(bg, 1 - 0.25 * vert);
+  // soft contact shadow where a nearer building stands beside this one: a value step, not a border
+  let ao = 0;
+  for (let d = 1; d <= 4; d++) {
+    if (c - d >= 0 && VD[r * cols + c - d] > b.rank + 1e-4) ao = Math.max(ao, 1 - (d - 1) / 4);
+    if (c + d < cols && VD[r * cols + c + d] > b.rank + 1e-4) ao = Math.max(ao, 1 - (d - 1) / 4);
+  }
+  const aoK = 1 - 0.7 * ao;
+  const ec = NEON[b.edgeC], si = r * cols + c;
+
+  if (Y < roof) {                                                        // antenna / mast
+    const isTop = Y - TOP[L][c] < cellY;
+    if (isTop) { gdyn = 4; gkey = b.id * 3; }
+    const on = isTop && DMODE !== 1;
+    v = on ? 1 : isTop ? 0.3 : 0.22; col = on ? NEON.red : isTop ? [0.45, 0.1, 0.15] : [0.45, 0.4, 0.6]; em = on ? mul(NEON.red, 0.5) : Z;
+    bg = mix(skyCol(X, Y), bg, 0.3); sparse = 0;
+  } else if (Y - roof < cellY && b.h > 0.28 && (lc === 0 || lc === nc - 1)) { // aircraft warning lights
+    gdyn = 4; gkey = b.id * 3 + (lc === 0 ? 1 : 2);
+    if (DMODE !== 1) { v = 0.9; col = NEON.red; em = mul(NEON.red, 0.4); } else { v = 0.15; col = [0.4, 0.08, 0.12]; }
+    sparse = 0;
+  } else if (Y - roof < cellY * 1.5 && b.roofNeon) {                       // glowing crown
+    gdyn = 2; gkey = b.id * 8 + 1;
+    v = 0.75 * LB[L]; col = ec; em = mul(ec, 0.35 * LB[L]); sparse = 0;
+    if (DMODE === 1) { v = 0.06 + 0.12 * v; em = mul(em, 0.04); }
+  } else if (SB[si] === b.id) {                                           // sign panel
+    gdyn = 3; gkey = b.id * 8 + 2;
+    v = SV[si]; col = [SC[si * 3], SC[si * 3 + 1], SC[si * 3 + 2]]; em = mul(col, 0.4 * v); bg = add(bg, mul(col, 0.14 * v)); sparse = 0; cap = RI.length - 1;
+    if (DMODE === 1) { v = 0.05 + 0.12 * v; em = mul(em, 0.03); }
+  } else if (b.roof === "dome") {                                         // stadium: lit from the tower side, ribbed by brightness
+    const g = smooth(0.0, 1.0, 1 - u) * 0.5 + 0.2 * (c % 4 === 0) + 0.15 * smooth(0, 0.02, Y - roof);
+    v = 0.12 + 0.35 * g; col = mix(NEON.cyan, NEON.violet, u); em = mul(col, 0.03); sparse = 0.4;
+  } else if (b.bands && lr % b.bands === 0 && L < 3) {                    // light bands on megastructures
+    v = 0.15; col = ec; em = mul(ec, 0.1); bright = 0.35 + 0.3 * hash(b.id, lr, 6); cap = 2; sparse = 0.5;
+  } else {                                                                // windows: brightness only, no frames
+    const [MC, MR] = b.rhythm, mc = lc % MC, mr = lr % MR;
+    const wcol = (lc / MC) | 0, wrow = (lr / MR) | 0;
+    if (!(MC > 1 && mc === 0) && !(MR > 1 && mr === 0)) {
+      const band = noise3(b.seed, wrow * 0.33, 0.5), band2 = noise3(b.seed + 5, wcol * 0.45, 1.5);
+      const p = b.lit * clamp01(0.5 + 0.9 * band + 0.45 * band2), hw = hash(b.id * 131 + wcol, wrow, 3);
+      let on = hw < p;
+      if (!b.facade && L >= 2 && hash(b.id * 7 + wrow, 3, 9) < 0.07) {     // a whole floor that sweeps on/off, window by window
+        gdyn = 1; gkey = b.id * 100000 + wrow * 10 + 7; gparam = wcol * 0.35; on = DMODE !== 1;
+      } else if (!b.facade && L >= 1 && hw >= p * 0.88 && hw < p * 1.15) { // single windows switching on and off
+        gdyn = 1; gkey = (hash(b.id, wcol * 997 + wrow, 77) * 1e9) | 0; on = DMODE !== 1;
+      }
+      if (on) {
+        const hv = hash(b.id, wcol * 7 + wrow, 8), wc = WIN[hv < b.warm * 0.7 ? 0 : hv < 0.8 ? 1 : hv < 0.92 ? 3 : 2];
+        const br = (0.4 + 0.6 * hash(wcol, wrow, b.id)) * LB[L];
+        v = 0.12 + 0.25 * br; col = wc; em = mul(wc, 0.035 * br); bg = add(bg, mul(wc, 0.03 * br)); sparse = 0;
+        cap = [1, 2, 2, 3, 5][L]; bright = 0.45 + 0.75 * br;   // tiny glyphs, bright colour: windows read small, the city reads huge
+      }
+    } else v *= 0.5;   // mullions and floor slabs are just darker wall
+  }
+  if (b.edge && Y >= roof) {                                             // neon wash on one side: a gradient, not a line
+    const RW = L >= 4 ? 6 : L === 3 ? 4 : 3;
+    const e = Math.min(b.edge & 1 ? lc : 99, b.edge & 2 ? nc - 1 - lc : 99);
+    const rimDyn = e < RW && !gdyn;
+    if (rimDyn) { gdyn = 9; gkey = b.id * 8 + 3; }
+    if (e < RW) {
+      const k = (1 - e / RW) ** 1.6 * LB[L], rc = rimDyn && DMODE === 2 ? NEON[b.edgeC2] : ec;   // variant 2: the colour it drifts to
+      v = Math.max(v, 0.08 + 0.3 * k); col = mix(col, rc, Math.min(1, k * 1.5)); em = add(em, mul(rc, 0.18 * k));
+      bg = add(bg, mul(rc, 0.08 * k)); sparse = 0; if (bright >= 0) bright = Math.max(bright, 0.3 + 0.6 * k);
+    }
+  }
+  if (b.facade && Y >= roof && !gdyn) {                                  // media facade: an LED wash animated in lightLevel()
+    gdyn = 8; gkey = b.id; gparam = vert;
+    if (DMODE !== 1) {
+      const fc = NEON[b.facadeC];
+      v = Math.max(v, 0.2 + 0.2 * hash(c, r, 15)); col = mix(col, fc, 0.75); em = add(em, mul(fc, 0.16));
+      bg = add(bg, mul(fc, 0.07)); sparse = 0; cap = 6; if (bright >= 0) bright = Math.max(bright, 0.8);
+    }
+  }
+  v *= aoK; bg = mul(bg, aoK); if (bright >= 0) bright *= 0.6 + 0.4 * aoK;
+  FOGJ = b.fogJ;
+  fogged(L, X, Y, v, col, bg, em, CLOUD_COVER[L], sparse, cap, bright);
+  FOGJ = 0;
+}
+
+function cnAt(X, Y) {        // 0 none; 1 shaft, 3 pod, 4 upper shaft, 5 skypod, 6 antenna
+  const hh = (BASE - Y) / TH; if (hh < 0 || hh > 1) return 0;
+  const dx = Math.abs(X - CNX), cH = cw / H;
+  if (hh > 0.825) return dx < cH * 0.5 ? 6 : 0;
+  if (hh > 0.795) return dx < 0.011 ? 5 : 0;
+  if (hh > 0.665) return dx < Math.max(cH * 0.8, 0.0065) ? 4 : 0;
+  if (hh > 0.585) return dx < podR((hh - 0.585) / 0.08) ? 3 : 0;
+  return dx < shaftW(hh) ? 1 : 0;
+}
+const podR = p => 0.014 + 0.026 * Math.pow(Math.sin(Math.PI * p), 0.6);
+const shaftW = hh => 0.0062 + 0.03 * Math.pow(1 - hh / 0.585, 2.4);
+// LED schemes the tower slowly cycles through: [led bottom, led top, rim, ring, pod rim, upper]
+const CNP = [
+  [NEON.magenta, NEON.violet, NEON.cyan, NEON.white, NEON.magenta, NEON.cyan],
+  [[0.1, 0.95, 0.85], [0.3, 0.6, 1.0], NEON.violet, [0.85, 1.0, 0.95], NEON.cyan, NEON.magenta],
+  [[1.0, 0.22, 0.35], [1.0, 0.55, 0.2], NEON.magenta, [1.0, 0.85, 0.8], [1.0, 0.3, 0.5], NEON.amber],
+];
+function shadeCN(k, X, Y) {
+  const hh = (BASE - Y) / TH, dx = X - CNX, cH = cw / H, cellY = ch / H;
+  const P = CNP[DMODE === 2 ? 1 : DMODE === 3 ? 2 : 0];
+  gdyn = 5; gkey = 0;
+  const led = mix(P[0], P[1], smooth(0, 0.6, hh));
+  let v, col, em, bg = [0.05, 0.03, 0.09];
+  if (k === 1) {                         // shaft: LED core, rim light toward cyan at the edges
+    const w = shaftW(hh), q = Math.abs(dx) / w, rim = smooth(0.55, 1, q), core = Math.abs(dx) < cH * 0.5 ? 1 : 0;
+    v = 0.3 + 0.25 * rim + 0.45 * core; col = mix(led, P[2], rim * 0.85);
+    em = mul(col, 0.08 + 0.2 * core + 0.12 * rim); bg = add(bg, mul(led, 0.12));
+  } else if (k === 3) {                  // main pod: dark underside, bright observation ring, glowing rim
+    const p = (hh - 0.585) / 0.08, q = Math.abs(dx) / podR(p), ring = smooth(0.3, 0.42, p) * smooth(0.66, 0.54, p);
+    v = 0.22 + 0.25 * p + 0.55 * ring + 0.25 * smooth(0.7, 1, q);
+    col = mix(mix(P[1], P[3], ring), P[4], smooth(0.7, 1, q) * (1 - ring));
+    em = mul(col, 0.1 + 0.3 * ring); bg = add(bg, mul(P[1], 0.1));
+  } else if (k === 4) { v = 0.6; col = P[5]; em = mul(P[5], 0.22); }
+  else if (k === 5) { v = 0.85; col = P[5]; em = mul(P[5], 0.45); }
+  else {                                 // antenna, beacon at the tip
+    const tip = Y - (BASE - TH * 0.999) < cellY * 1.2;
+    if (tip) { gdyn = 4; gkey = 99991; }
+    const on = tip && DMODE !== 1;
+    v = on ? 1 : 0.5 + 0.15 * Math.sin(hh * 90); col = on ? NEON.red : mix(P[0], NEON.red, smooth(0.85, 1, hh));
+    em = mul(col, on ? 1.2 : 0.15); bg = mix(skyCol(X, Y), bg, 0.4);
+  }
+  fogged(3, X, Y, v, col, bg, em, 0.55, 0, RI.length - 1);
+  gem = add(gem, mul(em, 0.6));           // tower lights cut through the haze
+}
+
+// highway: filled bands of light and shadow; returns true if it drew the cell, sets SHADOW under the deck
+let SHADOW = 1;
+const LAMP = [1.0, 0.55, 0.88];
+function shadeHighway(X, Y, c, r) {
+  SHADOW = 1;
+  const cellY = ch / H, cH = cw / H;
+  if (Y < HW_TOP - 0.042 || Y >= WATER) return false;
+  if (Y < HW_TOP) {
+    const lx = ((X - 0.03) % 0.105 + 0.105) % 0.105;
+    if (lx < cH && Y < HW_TOP - 0.042 + cellY) {                                 // lamp heads float as glows
+      gdyn = 6; gkey = c;
+      if (DMODE === 1) emit(0.35, LAMP, [0.04, 0.02, 0.04], mul(LAMP, 0.08)); else emit(1, LAMP, [0.06, 0.03, 0.06], mul(LAMP, 0.45));
+      return true;
+    }
+    return false;                                // car lanes are drawn live in drawTraffic()
+  }
+  if (Y < HW_TOP + cellY) { emit(0.55 + 0.15 * hash(c, r, 14), NEON.cyan, [0.02, 0.06, 0.08], mul(NEON.cyan, 0.22)); return true; }  // glowing edge of the deck
+  if (Y < HW_BOT) {
+    const g = (Y - HW_TOP) / (HW_BOT - HW_TOP);
+    if (HW_BOT - Y < cellY && hash(c, 0, 12) < 0.12) { emit(0.9, NEON.amber, [0.03, 0.02, 0.03], mul(NEON.amber, 0.3)); return true; }
+    emit(0.13 - 0.07 * g, [0.4, 0.3, 0.6], [0.018, 0.014, 0.03], Z, 0.3); return true;    // deck face fades into its own shadow
+  }
+  const px = ((X - 0.05) % 0.14 + 0.14) % 0.14;
+  if (px < 0.014) {                       // pillar, lit on one side by magenta
+    const q = px / 0.014;
+    emit(0.08 + 0.25 * smooth(0.5, 0, q), mix([0.4, 0.3, 0.6], NEON.magenta, smooth(0.5, 0, q)), [0.02, 0.015, 0.03], mul(NEON.magenta, 0.04 * smooth(0.5, 0, q)), 0.3);
+    return true;
+  }
+  SHADOW = 0.28;
+  return false;
+}
+// ---------- compose one frame ----------
+function writeCell(i) {
+  const k = i * 4, e = i * 3;
+  FG[k] = Math.min(255, gfg[0] * 255); FG[k + 1] = Math.min(255, gfg[1] * 255); FG[k + 2] = Math.min(255, gfg[2] * 255); FG[k + 3] = gch;
+  BG[k] = Math.min(255, gbg[0] * 255); BG[k + 1] = Math.min(255, gbg[1] * 255); BG[k + 2] = Math.min(255, gbg[2] * 255); BG[k + 3] = gsoft ? 0 : 255;
+  EM[e] = gem[0]; EM[e + 1] = gem[1]; EM[e + 2] = gem[2]; VV[i] = gv;
+}
+
+// what stands nearest at each cell (rank: sky -1, building layer + tie-break, tower 3.5, highway 4.2)
+let VD;
+function depthPass(rowW) {
+  if (!VD || VD.length !== n) VD = new Float32Array(n);
+  VD.fill(-1);
+  for (let r = 0; r < rowW; r++) {
+    const Y = (r + 0.5) * ch / H;
+    for (let c = 0; c < cols; c++) {
+      const X = (c + 0.5) * cw / H, i = r * cols + c;
+      const b4 = BID[4][c];
+      if (b4 >= 0 && Y >= TOP[4][c] && Y < B[b4].base) { VD[i] = B[b4].rank; continue; }
+      if (Y >= HW_TOP && Y < WATER && (Y < HW_BOT || ((X - 0.05) % 0.14 + 0.14) % 0.14 < 0.014)) { VD[i] = 4.2; continue; }
+      if (cnAt(X, Y)) { VD[i] = 3.5; continue; }
+      for (let L = 3; L >= 0; L--) {
+        const id = BID[L][c];
+        if (id >= 0 && Y >= TOP[L][c] && Y < B[id].base) { VD[i] = B[id].rank; break; }
+      }
+    }
+  }
+}
+
+let DMODE = 0, gdyn = 0, gkey = 0, gparam = 0;   // DMODE: 0 normal, 1 light off, 2/3 alternate tower LED schemes
+function shadeCell(c, r) {
+  const X = (c + 0.5) * cw / H, Y = (r + 0.5) * ch / H;
+  CC = c; CR = r; gv = 0; gsoft = 0; gdyn = 0; gkey = 0; gparam = 0; SHADOW = 1;
+  let done = false;
+  const b4 = BID[4][c];
+  if (b4 >= 0 && Y >= TOP[4][c] && Y < B[b4].base) { shadeBuilding(B[b4], X, Y, c, r); done = true; }
+  if (!done && shadeHighway(X, Y, c, r)) done = true;
+  if (!done) { const k = cnAt(X, Y); if (k) { shadeCN(k, X, Y); done = true; } }
+  if (!done) for (let L = 3; L >= 0; L--) {
+    const id = BID[L][c];
+    if (id >= 0 && Y >= TOP[L][c] && Y < B[id].base) { shadeBuilding(B[id], X, Y, c, r); done = true; break; }
+  }
+  if (!done) { shadeSky(X, Y); gsoft = 1; }
+  if (SHADOW < 1) { gfg = mul(gfg, SHADOW); gbg = mul(gbg, SHADOW); gem = mul(gem, SHADOW); gv *= SHADOW; }
+}
+
+// variants of each dynamic cell: 0 = as built (on / scheme 0), 1 = off, 2 + 3 = tower schemes 1 + 2
+let VAR, DI, DT, DF1, DF2, DF3, DP, rowW;
+function storeVar(k, i) {
+  const o = VAR[k], e = i * 3;
+  o.fg[e] = gfg[0]; o.fg[e + 1] = gfg[1]; o.fg[e + 2] = gfg[2]; o.ch[i] = gch;
+  o.em[e] = gem[0]; o.em[e + 1] = gem[1]; o.em[e + 2] = gem[2]; o.v[i] = gv;
+}
+function buildStatic() {
+  const t0 = performance.now();
+  rowW = Math.floor(WATER * H / ch);
+  VAR = [0, 1, 2, 3].map(() => ({ fg: new Float32Array(n * 3), ch: new Uint8Array(n), em: new Float32Array(n * 3), v: new Float32Array(n) }));
+  const di = [], dt = [], dk = [], dp = [];
+  depthPass(rowW);
+  for (let r = 0; r < rowW; r++) for (let c = 0; c < cols; c++) {
+    const i = r * cols + c;
+    DMODE = 0; shadeCell(c, r); writeCell(i);
+    if (!gdyn) continue;
+    const ty = gdyn, key = gkey, prm = gparam;
+    storeVar(0, i);
+    if (ty === 5) { DMODE = 2; shadeCell(c, r); storeVar(2, i); DMODE = 3; shadeCell(c, r); storeVar(3, i); }
+    else if (ty === 9) { DMODE = 2; shadeCell(c, r); storeVar(2, i); }
+    else { DMODE = 1; shadeCell(c, r); storeVar(1, i); }
+    DMODE = 0;
+    di.push(i); dt.push(ty); dk.push(key); dp.push(prm);
+  }
+  DI = Int32Array.from(di); DT = Uint8Array.from(dt);
+  buildTraffic();
+  DF1 = Float32Array.from(dk, k => hash(k, 1, 31)); DF2 = Float32Array.from(dk, k => hash(k, 2, 31)); DF3 = Float32Array.from(dk, k => hash(k, 3, 31)); DP = Float32Array.from(dp);
+  upload(1, tBg, cols, rows, BG); upload(4, tBgS, cols, rows, BG); upload(0, tFg, cols, rows, FG);
+  buildStatic.ms = performance.now() - t0;
+}
+
+// ---------- lights over time (all slow) ----------
+const frac = x => x - Math.floor(x);
+const TAU = Math.PI * 2, CNMAP = [0, 2, 3];
+function lightLevel(ty, f1, f2, f3, t, j) {
+  switch (ty) {
+    case 1: {                                   // window: on for a while, off for a while, soft fades; floors sweep via the delay
+      const P = 240 + 900 * f1, s = frac((t - DP[j]) / P + f2), fd = 2 / P;
+      return smooth(0, fd, s) * smooth(0.5, 0.5 - fd, s);
+    }
+    case 2: case 3: {                           // neon: slow breathing, and now and then a short stutter
+      const breath = 0.93 + 0.07 * Math.sin(t * TAU / (6 + 6 * f1) + f2 * TAU);
+      const P = ty === 3 ? (f3 < 0.15 ? 18 + 14 * f1 : 50 + 90 * f1) : 120 + 200 * f1;
+      const s = frac(t / P + f3) * P, dur = ty === 3 ? 0.9 : 0.5;
+      if (s < dur) return hash((t * 14) | 0, j, 41) > 0.45 ? breath : 0.08;
+      if (s < dur + 0.6) return breath * smooth(dur, dur + 0.6, s);   // tube warms back up
+      return breath;
+    }
+    case 4: {                                   // red beacons: soft slow pulse
+      const P = 3.2 + 1.6 * f1, s = frac(t / P + f2);
+      return 0.12 + 0.88 * Math.exp(-(((s - 0.12) / 0.09) ** 2));
+    }
+    case 8: {                                   // media facade: a band climbing the tower, a slow breath, or bands falling
+      const v = DP[j];
+      if (f3 < 0.4) { const pos = frac(t / (26 + 22 * f1) + f2) * 1.6 - 0.3; return Math.exp(-(((v - pos) / 0.08) ** 2)); }
+      if (f3 < 0.75) return 0.7 * (0.5 - 0.5 * Math.cos(t * TAU / (16 + 12 * f1) + f2 * TAU));
+      const pos = 1.3 - frac(t / (30 + 20 * f1) + f2) * 1.6;
+      return Math.max(Math.exp(-(((v - pos) / 0.06) ** 2)), 0.8 * Math.exp(-(((v - pos + 0.45) / 0.06) ** 2)));
+    }
+    case 6: return 0.88 + 0.12 * Math.sin(t * 0.6 + f1 * TAU);   // street lamps breathe
+  }
+  return 1;
+}
+
+function frame(t) {
+  const tStart = performance.now();
+  const u = Math.max(0, t) / 90, p = ((Math.floor(u) % 3) + 3) % 3, cnF = smooth(0.8, 1, frac(u));   // tower scheme crossfade every 90 s
+  for (let j = 0; j < DI.length; j++) {
+    const i = DI[j], ty = DT[j];
+    let A, Bv, m;
+    if (ty === 5) { A = VAR[CNMAP[(p + 1) % 3]]; Bv = VAR[CNMAP[p]]; m = cnF; }
+    else if (ty === 9) { A = VAR[2]; Bv = VAR[0]; m = 0.5 - 0.5 * Math.cos(t * TAU / (40 + 50 * DF1[j]) + DF2[j] * TAU); }   // edge glow drifts between two colours
+    else { A = VAR[0]; Bv = VAR[1]; m = lightLevel(ty, DF1[j], DF2[j], DF3[j], t, j); }
+    const e = i * 3, k = i * 4, q = 1 - m;
+    FG[k] = Math.min(255, (A.fg[e] * m + Bv.fg[e] * q) * 255);
+    FG[k + 1] = Math.min(255, (A.fg[e + 1] * m + Bv.fg[e + 1] * q) * 255);
+    FG[k + 2] = Math.min(255, (A.fg[e + 2] * m + Bv.fg[e + 2] * q) * 255);
+    FG[k + 3] = m >= 0.5 ? A.ch[i] : Bv.ch[i];
+    EM[e] = A.em[e] * m + Bv.em[e] * q; EM[e + 1] = A.em[e + 1] * m + Bv.em[e + 1] * q; EM[e + 2] = A.em[e + 2] * m + Bv.em[e + 2] * q;
+    VV[i] = A.v[i] * m + Bv.v[i] * q;
+  }
+  const t1 = performance.now();
+  drawTraffic(t);
+  const t2 = performance.now();
+  renderWater(t);
+  const t3 = performance.now();
+  gpuGlow();
+  const t4 = performance.now();
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tFg); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, FG);
+  const wsub = BG.subarray(rowW * cols * 4);                                       // only the water rows of the background change
+  for (const [u, tx] of [[1, tBg], [4, tBgS]]) { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, tx); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, rowW, cols, rows - rowW, gl.RGBA, gl.UNSIGNED_BYTE, wsub); }
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  if (BENCH) { gl.finish(); const t5 = performance.now(); const bs = BENCH; bs.n++; bs.lights += t1 - tStart; bs.traffic += t2 - t1; bs.water += t3 - t2; bs.glow += t4 - t3; bs.gpu += t5 - t4; }
+  frame.avg = (frame.avg || 0) * 0.95 + (performance.now() - tStart) * 0.05;
+  if (HUD) {
+    frame.avg = (frame.avg || 0) * 0.9 + (performance.now() - tStart) * 0.1;
+    hud.textContent = `${cols}×${rows} cells · build ${buildStatic.ms.toFixed(0)} ms · frame ${frame.avg.toFixed(1)} ms · ${DI.length} live cells · t ${t.toFixed(0)}s`;
+  }
+}
+
+// ---------- traffic: two lanes of cars with long timelapse-style light trails ----------
+// far lane: red tail lights drifting right; near lane: cyan-white headlights drifting left
+let LANES = [], CARS = [];
+function buildTraffic() {
+  const rRail = Math.floor(HW_TOP * H / ch);
+  LANES = [rRail - 2, rRail - 1].map((r, lane) => {
+    const cells = [];
+    for (let c = 0; c < cols; c++) {
+      const Y = (r + 0.5) * ch / H, b4 = BID[4][c];
+      if (b4 >= 0 && Y >= TOP[4][c] && Y < B[b4].base) continue;      // hidden behind a foreground tower
+      cells.push(c);
+    }
+    const idx = Int32Array.from(cells, c => r * cols + c);
+    return { r, lane, cells: Int32Array.from(cells), baseFG: Uint8Array.from(idx.flatMap ? [] : []), idx,
+             fg: new Uint8Array(cells.length * 4).map((_, k) => FG[idx[k >> 2] * 4 + (k & 3)]),
+             em: new Float32Array(cells.length * 3).map((_, k) => EM[idx[(k / 3) | 0] * 3 + k % 3]),
+             v: Float32Array.from(idx, i => VV[i]) };
+  });
+  const Rr = mulberry(SEED * 113 + 9), span = AW + 0.6;
+  CARS = [];
+  for (let lane = 0; lane < 2; lane++) for (let k = 0; k < 26; k++)
+    CARS.push({ lane, dir: lane ? -1 : 1, p0: Rr() * span, v: 0.05 + 0.03 * Rr(), len: 0.05 + 0.12 * Rr(), br: 0.6 + 0.4 * Rr(), seed: Rr() * 100, span });
+}
+const TAIL = [1.0, 0.16, 0.3], HEAD = [0.75, 0.95, 1.0];
+let TR = new Float32Array(0);
+function drawTraffic(t) {
+  const cwH = cw / H;
+  for (const L of LANES) {
+    const nc = L.cells.length;
+    if (TR.length < cols) TR = new Float32Array(cols);
+    TR.fill(0, 0, cols);
+    for (const car of CARS) {
+      if (car.lane !== L.lane) continue;
+      // platoons: a car only shows while slow traffic-density noise at its position is high
+      let x = ((car.p0 + car.v * t) % car.span) - 0.3;
+      if (car.dir < 0) x = AW - x;
+      const dens = 0.5 + 0.5 * noise3(x * 1.5, L.lane * 5 + car.seed * 0.01, t * 0.02);
+      const vis = smooth(0.35, 0.55, dens) * car.br;
+      if (vis < 0.02) continue;
+      const cHead = Math.floor(x / cwH), nTail = Math.ceil(car.len / cwH);
+      for (let a = -1; a <= nTail; a++) {
+        const c = cHead - a * car.dir;
+        if (c < 0 || c >= cols) continue;
+        const sv = a <= 0 ? 1 : Math.exp(-a / (nTail * 0.35));
+        TR[c] = Math.max(TR[c], sv * vis);
+      }
+    }
+    const col = L.lane ? HEAD : TAIL;
+    for (let k = 0; k < nc; k++) {
+      const c = L.cells[k], i = L.idx[k], s = TR[c];
+      const f4 = i * 4, e3 = i * 3;
+      if (s < 0.06) {                                 // restore what's behind
+        FG[f4] = L.fg[k * 4]; FG[f4 + 1] = L.fg[k * 4 + 1]; FG[f4 + 2] = L.fg[k * 4 + 2]; FG[f4 + 3] = L.fg[k * 4 + 3];
+        EM[e3] = L.em[k * 3]; EM[e3 + 1] = L.em[k * 3 + 1]; EM[e3 + 2] = L.em[k * 3 + 2]; VV[i] = L.v[k];
+        continue;
+      }
+      CC = c; CR = L.r;
+      emit(0.2 + 0.8 * s, col, Z, mul(col, 0.35 * s), 0, RI.length - 1, 0.35 + 0.75 * s);
+      FG[f4] = Math.min(255, gfg[0] * 255); FG[f4 + 1] = Math.min(255, gfg[1] * 255); FG[f4 + 2] = Math.min(255, gfg[2] * 255); FG[f4 + 3] = gch;
+      EM[e3] = L.em[k * 3] + gem[0]; EM[e3 + 1] = L.em[k * 3 + 1] + gem[1]; EM[e3 + 2] = L.em[k * 3 + 2] + gem[2]; VV[i] = gv;
+    }
+  }
+}
+
+// water: a rippled, dimmed mirror of everything above the shoreline (redone each frame so lights reflect)
+let WX, WR, WK, WS, WH1, WJ, WD, wFrame = 0;
+function rippleFields(t, phase) {      // where each water cell samples its reflection from; changes slowly, so 1/6 of the rows are refreshed per frame
+  if (!WX || WX.length !== n) {
+    phase = -1;
+    WX = new Int32Array(n); WR = new Int32Array(n); WK = new Float32Array(n); WS = new Float32Array(n);
+    WH1 = new Float32Array(n); WJ = new Float32Array(n); WD = new Float32Array(n);
+    for (let r = rowW + 1; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const i = r * cols + c; WH1[i] = hash(c, r, 1); WJ[i] = (hash(c, r, 2) - 0.5) * 1.6; WD[i] = smooth(WATER, 1.05, (r + 0.5) * ch / H);
+    }
+  }
+  for (let r = rowW + 1; r < rows; r++) {
+    if (phase >= 0 && (r - rowW) % 6 !== phase) continue;
+    const Y = (r + 0.5) * ch / H, depth = smooth(WATER, 1.05, Y);
+    for (let c = 0; c < cols; c++) {
+      const X = (c + 0.5) * cw / H, i = r * cols + c;
+      WX[i] = Math.min(cols - 1, Math.max(0, c + Math.round(noise3(X * 9, Y * 40, t * 0.12 + 2) * (1 + 3 * depth))));
+      WR[i] = Math.max(0, 2 * rowW - r - Math.round(Math.abs(noise3(X * 4, Y * 30, 5 + t * 0.05)) * 2));
+      WK[i] = 0.7 + 0.6 * (0.5 + 0.5 * noise3(X * 3, Y * 60, 11 + t * 0.08));
+      WS[i] = 0.5 + 0.5 * noise3(X * 2, Y * 18, t * 0.05);
+    }
+  }
+}
+// water: a rippled, deep-blue mirror of everything above the shoreline; written straight into the buffers (no allocations)
+function renderWater(t) {
+  rippleFields(t, wFrame++ % 6);
+  const NR = RI.length - 1;
+  for (let c = 0; c < cols; c++) {     // promenade: a soft row of shore lights
+    const r = rowW, i = r * cols + c;
+    CC = c; CR = r; gsoft = 1;
+    const h = hash(c, r, 21), col = h < 0.12 ? NEON.cyan : h < 0.24 ? NEON.magenta : NEON.amber, on = h < 0.35;
+    const tw = 0.8 + 0.2 * Math.sin(t * (0.3 + 0.5 * h) + h * 50);
+    emit(on ? 0.55 * tw : 0.08, on ? col : [0.4, 0.3, 0.6], [0.03, 0.015, 0.04], on ? mul(col, 0.3 * tw) : Z, on ? 0 : 0.3);
+    writeCell(i);
+  }
+  for (let r = rowW + 1; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c, sx = WX[i], row = WR[i] * cols, depth = WD[i];
+      let fr = 0, fgc = 0, fb = 0, br = 0, bgg = 0, bb = 0, er = 0, eg = 0, eb = 0, vs = 0;
+      for (let d = -2; d <= 2; d++) {   // horizontal smear
+        let x = sx + d; x = x < 0 ? 0 : x >= cols ? cols - 1 : x;
+        const j = row + x, k = j * 4, e = j * 3, wgt = d === 0 ? 2 : 1;
+        fr += FG[k] * wgt; fgc += FG[k + 1] * wgt; fb += FG[k + 2] * wgt; vs += VV[j] * wgt;
+        br += BG[k] * wgt; bgg += BG[k + 1] * wgt; bb += BG[k + 2] * wgt; er += EM[e] * wgt; eg += EM[e + 1] * wgt; eb += EM[e + 2] * wgt;
+      }
+      const m = Math.max(1, fr, fgc, fb), kb = (0.34 - 0.2 * depth) / (6 * 255);
+      let v = vs / 6 * (1.3 - 0.7 * depth) * WK[i]; v = v < 0 ? 0 : v > 1 ? 1 : v;
+      const tb = 0.28 + 0.3 * depth, sw = 0.75 + 0.5 * WS[i];            // reflections cool toward blue; slow swell in the deep blue
+      const rr = fr / m + (0.25 - fr / m) * tb, rg = fgc / m + (0.45 - fgc / m) * tb, rb = fb / m + (1.0 - fb / m) * tb;
+      let chr = 0;
+      if (v > 0.03 && WH1[i] < 0.35 + v * 2.2) { const q = Math.round(v * NR + WJ[i]); chr = RI[q < 1 ? 1 : q > NR ? NR : q]; }
+      const lb = 0.22 + 0.9 * v, k = i * 4, e = i * 3;
+      FG[k] = Math.min(255, rr * lb * 255); FG[k + 1] = Math.min(255, rg * lb * 255); FG[k + 2] = Math.min(255, rb * lb * 255); FG[k + 3] = chr;
+      BG[k] = Math.min(255, (0.004 * sw + br * kb * 0.8) * 255); BG[k + 1] = Math.min(255, (0.014 * sw + bgg * kb * 0.9) * 255);
+      BG[k + 2] = Math.min(255, ((0.06 + 0.035 * depth) * sw + bb * kb * 1.1) * 255); BG[k + 3] = 0;
+      EM[e] = er * 0.05; EM[e + 1] = eg * 0.06; EM[e + 2] = eb * 0.08 + 0.004 * depth; VV[i] = chr ? v : 0;
+    }
+  }
+}
+
+let t0 = performance.now(), last = 0, nativePaused = false, looping = false, pausedAt = null;
+const now2t = now => Math.max(0, now - t0) / 1000 * SPEED;   // never negative: a refresh timestamp can predate t0
+// wake only when a frame is due (a timer at FPS), then draw on the next display refresh: no 60 Hz wake-ups in between
+function tick(now) {
+  if (nativePaused || document.hidden) { looping = false; return; }
+  last = now; frame(now2t(now)); tick.frames = (tick.frames || 0) + 1;
+  const wait = Math.max(0, 1000 / FPS - (performance.now() - now) - 4);
+  setTimeout(() => requestAnimationFrame(tick), wait);
+}
+// ?report=http://127.0.0.1:PORT — test hook: posts the frame count every 5 s so a CPU benchmark can confirm it is really animating
+if (Q.get("report")) setInterval(() => fetch(Q.get("report") + "/f?" + (tick.frames || 0) + "&hidden=" + document.hidden + "&js=" + (frame.avg || 0).toFixed(2)).catch(() => {}), 5000);
+function applyPause() {
+  const p = nativePaused || document.hidden;
+  if (p && pausedAt === null) pausedAt = performance.now();
+  if (!p && pausedAt !== null) { t0 += performance.now() - pausedAt; pausedAt = null; }
+  if (!p && !looping && STILL === null) { looping = true; requestAnimationFrame(tick); }
+}
+window.skyline = { pause(p) { nativePaused = !!p; applyPause(); }, setFps(f) { FPS = Math.max(5, Math.min(60, +f || FPS)); } };
+document.addEventListener("visibilitychange", applyPause);
+
+function go() { setup(); buildStatic(); frame(STILL ?? now2t(performance.now())); }
+addEventListener("resize", () => { clearTimeout(go.tm); go.tm = setTimeout(go, 150); });
+// ?bench=1: time each stage over 300 frames and print the averages
+const BENCH = Q.get("bench") === "1" ? { n: 0, lights: 0, traffic: 0, water: 0, glow: 0, gpu: 0 } : null;
+go();
+if (BENCH) {
+  for (let f = 0; f < 300; f++) frame(f / 24 * SPEED);
+  const b = BENCH, o = {}; for (const k of ["lights", "traffic", "water", "glow", "gpu"]) o[k] = +(b[k] / b.n).toFixed(2);
+  o.total = +(Object.values(o).reduce((a, x) => a + x, 0)).toFixed(2); o.cells = n; o.live = DI.length; o.build = +buildStatic.ms.toFixed(0);
+  document.title = "BENCH " + JSON.stringify(o);
+  const pre = document.createElement("pre"); pre.id = "bench"; pre.textContent = JSON.stringify(o); document.body.appendChild(pre);
+} else
+if (STILL === null) { looping = true; requestAnimationFrame(tick); }
+</script>
+</body>
+</html>

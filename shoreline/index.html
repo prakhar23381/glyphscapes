@@ -25,7 +25,8 @@ let   FPS   = +Q.get("fps")   || (LITE ? 20 : 60);
 const CELL  = +Q.get("cell")  || 0;     // char width in css px (0 = auto)
 const SPEED = +Q.get("speed") || 1;
 const HUD   = Q.get("hud") === "1";
-const STILL = Q.has("still") ? +Q.get("still") : null; // debug: render one frozen frame at t=STILL
+let   STILL = Q.has("still") ? +Q.get("still") : null; // debug: render one frozen frame at t=STILL
+const BIG1  = Q.get("big") === "1";   // debug: make wave 0 a massive one every cycle
 
 // ---------- seeded simplex noise (3D) ----------
 const perm = new Uint8Array(512);
@@ -161,26 +162,31 @@ function updateWaves(t) {
   for (let i = 0; i < NW; i++) {
     const w = waves[i];
     const ph = t / PERIOD + i / NW, k = Math.floor(ph), p = ph - k;
-    const r1 = hash(k, i, 7), r2 = hash(k, i, 11);
-    const runup = 0.0 + 0.11 * r1;            // how far up the sand this one reaches
+    const r1 = hash(k, i, 7), r2 = hash(k, i, 11), big = BIG1 ? i === 0 : hash(k, i, 13) < 0.07;
+    // how far up the sand this one reaches; a rare massive wave floods the whole beach, then drains
+    const runup = big ? 0.8 + 0.3 * r1 : 0.04 + 0.17 * r1 * r1 + 0.05 * r1;
     const start = -1.0;
-    const peak = 0.44 + 0.1 * r2;
+    const peak = big ? 0.56 + 0.06 * r2 : 0.44 + 0.1 * r2;
+    w.big = big;
     w.seed = i * 31.7 + (k % 97) * 3.1;
     w.fmax = runup;
     if (p < peak) {
       const u = p / peak, e = 1 - (1 - u) * (1 - u);
       w.f = start + (runup - start) * e;
-      w.env = smooth(0, 0.1, p) * (0.3 + 0.7 * smooth(0.35, 0.8, u));
-      w.width = 0.05 + 0.17 * u;
+      w.env = big ? smooth(0, 0.06, p) * (0.6 + 0.4 * smooth(0.1, 0.6, u))
+                  : smooth(0, 0.1, p) * (0.3 + 0.7 * smooth(0.35, 0.8, u));
+      w.wash = big ? 0.35 * smooth(0.15, 0.5, u) : 0;
+      w.width = big ? 0.06 + 0.4 * u : 0.05 + 0.17 * u;
       w.rec = 0; w.resid = 0.01;
     } else {
       const u = (p - peak) / (1 - peak);
       const e = 0.5 - 0.5 * Math.cos(Math.PI * u);
       w.f = runup - (runup + 0.14) * e;
       w.env = 1 - smooth(0.05, 0.95, u);
-      w.width = 0.2 + 0.1 * u;
+      w.width = big ? 0.46 - 0.2 * u : 0.2 + 0.1 * u;
       w.rec = (1 - u) * 0.85;
-      w.resid = Math.max(0.006, (runup - w.f) * 0.55);
+      w.wash = big ? 0.35 * (1 - smooth(0, 0.7, u)) : 0;
+      w.resid = Math.max(0.006, (runup - w.f) * (big ? 0.3 : 0.55));
     }
   }
 }
@@ -321,6 +327,7 @@ function applyPause() {
 window.shoreline = {
   pause(p) { nativePaused = !!p; applyPause(); },
   setFps(f) { FPS = Math.max(5, Math.min(60, +f || FPS)); },
+  renderAt(sec) { STILL = sec; render(0); },   // for recording: draw the frame at time sec (call with increasing times)
 };
 document.addEventListener("visibilitychange", applyPause);
 
@@ -408,7 +415,7 @@ function render(now) {
       const fr = w.f + wig;
       const x = fr - d;
       let prof;
-      if (x >= 0) { water = true; prof = 0.75 * Math.exp(-x / w.width) + 0.55 * Math.exp(-x / 0.035); }
+      if (x >= 0) { water = true; prof = 0.75 * Math.exp(-x / w.width) + 0.55 * Math.exp(-x / 0.035) + w.wash * Math.exp(-x / 0.6); }
       else {
         prof = w.rec * Math.exp(x / w.resid) * 0.7;
         if (d < w.fmax + wig) wet = Math.max(wet, w.rec);

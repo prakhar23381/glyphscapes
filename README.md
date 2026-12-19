@@ -1,82 +1,29 @@
-# Shoreline
+# glyphscapes
 
-An aerial shoreline drawn entirely in ASCII characters: a slow, endless, top-down shot of the sea meeting the sand. It runs as a macOS **screen saver** and as a **live desktop wallpaper** that uses very little CPU.
+Live wallpapers drawn entirely with text characters: wide, slow scenes in which every pixel is a glyph. Each one is a single self-contained `index.html` that animates on a canvas. Open it in a browser to watch it, or use it as your Mac's desktop, screen saver and lock screen with [Backdrop](https://github.com/prakhar23381/backdrop).
 
-![Shoreline](wallpaper/Shoreline-still.png)
+## Shoreline
 
-Dark teal sea fills the top-left of the screen. A band of foam runs diagonally through the middle, and dotted amber sand fills the bottom-right. Waves come in roughly every 26 seconds, each reaching a slightly different distance up the beach. As they pull back they leave foam and darker wet sand. Every so often something passes through:
+![Shoreline](shoreline/preview.gif)
 
-- **A small boat** crossing open water, leaving a V-shaped wake behind it.
-- **A manta ray** gliding under the surface as a dark silhouette.
-- **Cloud shadows** drifting slowly across sea and sand.
+A top-down view of a beach. Slow waves roll up the sand and drain back, leaving it wet. Now and then a massive wave floods the whole frame. A small boat leaves a wake, a manta ray glides under the surface, and cloud shadows drift over everything. *(The GIF is sped up 3× and set to show a massive wave.)*
 
-Everything is generated in code with simplex noise. There are no images or video, and it never repeats exactly.
+[Still image](shoreline/preview.png) · [Details](shoreline/README.md) · [Open the page](shoreline/index.html)
 
-Inspired by [an ASCII shoreline reel](https://www.instagram.com/reel/DhFWFbMz2Wg/). The reel never shows its generator code, so this is a from-scratch version.
+## Skyline
 
-## What's in the repo
+![Skyline](skyline/preview.gif)
 
-| Path | What it is |
-| --- | --- |
-| `index.html` | The whole animation: one self-contained HTML/JS file drawn on a canvas. Open it in any browser. |
-| `saver/` | `ShorelineView.swift`, a `ScreenSaverView` that hosts the page in a `WKWebView`, plus its `Info.plist` and thumbnails. |
-| `wallpaper/` | `main.swift`, a menu-bar app that puts the animation behind your desktop icons on every display, plus `Info.plist` and a high-resolution still. |
-| `build.sh` | Compiles both bundles with `swiftc` and ad-hoc signs them. No Xcode project is needed. |
+A cyberpunk Toronto at night. Layers of hazy towers rise toward a downtown cluster around the CN Tower, whose LEDs slowly change scheme. Windows light up and go dark over time, and cars streak along the waterfront with long light trails, reflected in the lake. It renders with WebGL, with the glow blurred on the GPU.
 
-## Build and install
+[Still image](skyline/preview.png) · [Details](skyline/README.md) · [Open the page](skyline/index.html)
 
-You need macOS 13 or later on Apple silicon, and the Xcode command-line tools (`xcode-select --install`).
+## Using them as wallpapers
 
-```sh
-./build.sh            # builds build/Shoreline.saver and build/Shoreline Wallpaper.app
-./build.sh install    # also copies them to ~/Library/Screen Savers and ~/Applications
-```
+Install [Backdrop](https://github.com/prakhar23381/backdrop) and point it at a clone of this repo (**More → Add Folder of Wallpapers…**). Every folder here then appears in its menu, and one click switches your desktop, screen saver and lock screen.
 
-Then:
+## Adding a wallpaper
 
-- **Screen saver:** open System Settings → Screen Saver and choose **Shoreline**.
-- **Wallpaper:** open `~/Applications/Shoreline Wallpaper.app`. A 🌊 icon appears in the menu bar.
-- **Lock screen:** macOS can't use a live wallpaper there. Set `wallpaper/Shoreline-still.png` as your wallpaper in System Settings → Wallpaper.
-
-## The wallpaper app
-
-The wallpaper is built to stay out of the way:
-
-- It runs at 20 fps by default, using a lighter rendering path (the glow is blurred on a small grid in JS instead of with a CSS filter).
-- It pauses completely, freezing on the current frame at 0% CPU, when:
-  - the desktop is covered by windows,
-  - the screen is locked, asleep, or showing the screen saver,
-  - you pause it from the menu, or
-  - optionally, whenever the desktop isn't the active app (Finder isn't frontmost). This is off by default; turn on **Animate Only When Desktop Is Active** in the menu.
-- Menu-bar options: Pause/Resume, **Animate Only When Desktop Is Active**, Frame Rate (15 / 20 / 30), **Open at Login**, Quit.
-
-You can also set Open at Login from the terminal:
-
-```sh
-~/Applications/Shoreline\ Wallpaper.app/Contents/MacOS/ShorelineWallpaper --login on   # or off
-```
-
-## Playing with it in a browser
-
-Open `index.html` directly. URL parameters:
-
-| Parameter | Effect |
-| --- | --- |
-| `fps=30` | Frame-rate cap (default 60, or 20 with `lite`) |
-| `lite=1` | Lighter rendering path used by the wallpaper |
-| `cell=12` | Character cell size in CSS pixels |
-| `speed=2` | Time multiplier |
-| `boat=1`, `ray=1` | Bring the boat or the manta ray in right away |
-| `clouds=0` | Turn off cloud shadows |
-| `still=27` | Render a single frame at t = 27 s and stop |
-| `hud=1` | Show frame time and what's on screen |
-
-For example: `index.html?boat=1&ray=1&hud=1`.
-
-## How it works
-
-- **Shore coordinates.** Every character cell is mapped to *s* (distance along the shore) and *d* (distance across it, positive toward land). The shoreline is a noisy diagonal from bottom-left to top-right.
-- **Waves.** Three overlapping waves, each with a run-up distance picked at random every cycle. Foam is domain-warped fractal noise mapped onto ` .:~+ox08@`. Behind a retreating wave, foam residue and a band of wet sand slowly fade.
-- **Rendering.** Glyphs are pre-drawn into an atlas, one row per brightness level of each palette (water, sand, dusk), and stamped with `drawImage`. A one-pixel-per-cell glow layer is blurred and laid over the top.
-- **Speed.** Anything that depends only on *s* (shore wiggle, wave edges) is computed into 1024-entry lookup tables each frame, which halved the frame time.
-- **Visitors.** The boat's wake follows the Kelvin angle (about 19.5°), with a churned centre line and ripples across it. The manta ray is a signed-distance shape with a slate-coloured edge. Cloud shadows are low-resolution noise, smoothly interpolated, that dims both brightness and glow.
+1. Make a folder with an `index.html` that animates using `requestAnimationFrame`.
+2. Optionally, add a `backdrop.json` to tune how Backdrop runs it (see the Backdrop README).
+3. Add a `preview.gif` and `preview.png`, and a section to this README.
