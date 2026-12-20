@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ginkgo — ASCII autumn tree</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; cursor: none; }
+  /* the crown's own light on the night behind it: static CSS, painted once */
+  body { background: radial-gradient(ellipse 46% 40% at 50% 40%, rgba(130, 84, 22, .2), rgba(70, 44, 12, .07) 55%, transparent 75%), #000; }
+  canvas { position: fixed; inset: 0; display: block; }
+  /* glow: no CSS filters. Both layers are tiny images blurred in JS; the GPU only upscales them */
+  #bloom { opacity: 1; }                       /* wide light, behind the glyphs */
+  #halo  { mix-blend-mode: screen; opacity: .8; }  /* tight halo, over the glyphs: makes them luminous */
+  #hud { position: fixed; left: 12px; bottom: 10px; font: 11px ui-monospace, Menlo, monospace;
+         color: #c93; opacity: .75; display: none; white-space: pre; }
+</style>
+</head>
+<body>
+<canvas id="bloom"></canvas>
+<canvas id="txt"></canvas>
+<canvas id="leaf"></canvas>
+<canvas id="halo"></canvas>
+<div id="hud"></div>
+<script>
+"use strict";
+// ---------- settings (URL: ?fps=60&cell=9&speed=1&seed=7&hud=1&gust=1&still=30&lite=1) ----------
+const Q = new URLSearchParams(location.search);
+const LITE  = Q.get("lite") === "1";          // wallpaper mode: lower frame rate
+let   FPS   = +Q.get("fps") || (LITE ? 20 : 60);
+const CELL  = +Q.get("cell") || 0;
+const SPEED = +Q.get("speed") || 1;
+const HUD   = Q.get("hud") === "1";
+const SEED  = Q.has("seed") ? (+Q.get("seed") >>> 0) : (Math.random() * 2 ** 32) >>> 0;
+const GUST  = Q.get("gust") === "1";          // debug: a strong gust arrives a few seconds in
+const WINDK = Q.has("wind") ? +Q.get("wind") : 1;
+let   STILL = Q.has("still") ? +Q.get("still") : null;
+const PRE   = 40;                             // seconds simulated before the first frame
+
+// ---------- deterministic randomness ----------
+// Nothing here is truly random at run time: every "event" is a hash of (seed, slot), and every texture a
+// value-noise lookup, so it never repeats visibly but costs almost nothing.
+function mulberry32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function hash(x, y, z) {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 1274126177) + Math.imul(SEED, 2246822519)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1103515245); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+const VN = new Float32Array(65536);
+{ const r = mulberry32(SEED ^ 0x9E3779B9); for (let i = 0; i < 65536; i++) VN[i] = r(); }
+function vnoise(x, y) {                       // wrapping 2D value noise, 0..1, four table reads
+  const xf = Math.floor(x), yf = Math.floor(y);
+  let u = x - xf, v = y - yf; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v);
+  const x0 = xf & 255, y0 = (yf & 255) << 8, x1 = (x0 + 1) & 255, y1 = ((yf + 1) & 255) << 8;
+  const a = VN[y0 | x0], b = VN[y0 | x1], c = VN[y1 | x0], d = VN[y1 | x1];
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const smooth = (a, b, v) => { const u = clamp01((v - a) / (b - a)); return u * u * (3 - 2 * u); };
+let rng = mulberry32(SEED ^ 0xC0FFEE);
+
+// ---------- glyphs & palettes ----------
+const LEAF_L = "aceosuvxyrtnfi";                // light leaf glyphs
+const LEAF_H = "XYV08SoeaXY#%";                // heavy, for the brightest leaves
+const WOOD_V = "|||!|il|", WOOD_R = "//", WOOD_L = "\\\\", WOOD_H = "-~", WOOD_X = "xrvtYY/|\\";
+const STARC  = "·.+*";
+const FALLC  = "aceosuvxyfYXV08%t";
+const METC   = ".·:+*";                   // tail -> head, by density
+const SOILC  = "-~_-~/\\.:,-~";
+const ALL = [...new Set((METC + LEAF_L + LEAF_H + WOOD_V + WOOD_R + WOOD_L + WOOD_H + WOOD_X + STARC + FALLC + SOILC).split(""))].join("");
+const NCH = ALL.length, CI = {}; [...ALL].forEach((c, i) => (CI[c] = i));
+const idx = s => Int16Array.from([...s].map(c => CI[c]));
+const LLI = idx(LEAF_L), LHI = idx(LEAF_H), WVI = idx(WOOD_V), WRI = idx(WOOD_R), WLI = idx(WOOD_L),
+      WHI = idx(WOOD_H), WXI = idx(WOOD_X), FALLI = idx(FALLC), SOILI = idx(SOILC);
+
+const LV = 32;
+function ramp(stops, v) {
+  for (let i = 1; i < stops.length; i++) if (v <= stops[i][0]) {
+    const [a, ca] = stops[i - 1], [b, cb] = stops[i], u = (v - a) / (b - a);
+    return ca.map((c, k) => Math.round(c + (cb[k] - c) * u));
+  }
+  return stops[stops.length - 1][1];
+}
+const PALS = [
+  [[0,[70,38,10]],[0.3,[155,95,22]],[0.55,[224,160,40]],[0.75,[246,206,96]],[0.9,[255,238,185]],[1,[255,252,240]]], // leaf
+  [[0,[38,22,9]],[0.5,[118,76,30]],[1,[210,155,72]]],                                                             // wood
+  [[0,[26,26,30]],[0.6,[150,150,162]],[1,[246,246,255]]],                                                          // star
+  [[0,[40,20,7]],[0.5,[128,64,20]],[1,[212,122,46]]],                                                              // soil
+];
+const P_LEAF = 0, P_WOOD = 1, P_STAR = 2, P_SOIL = 3;
+// a cell's whole appearance is one int, so "did this cell change?" is a single compare
+const code = (pal, b, ci) => b < 0.03 ? 0 : ((pal * LV + Math.min(LV - 1, (b * (LV - 1) + 0.5) | 0)) * NCH + ci) + 1;
+
+// ---------- canvas ----------
+const txt = document.getElementById("txt"), leafC = document.getElementById("leaf");
+const bloomC = document.getElementById("bloom"), haloC = document.getElementById("halo");
+const ctx = txt.getContext("2d"), lctx = leafC.getContext("2d"), bctx = bloomC.getContext("2d"), hctx = haloC.getContext("2d");
+const hud = document.getElementById("hud"); if (HUD) hud.style.display = "block";
+if (HUD) addEventListener("error", e => { hud.textContent = "error: " + e.message + " @" + e.lineno; });
+
+let LPAD, LSW, LSH, leafAtlas;
+let W, H, AW, dpr, cw, ch, cwp, chp, cols, rows, N, CWH, CHH, atlas, gd, GF, himg, bimg, bw, bh;
+let H1, H2, H3, cur, prev;
+// tree fields, rasterised once per resize, then only *sampled* (with sway) each frame
+let CF, HN, SF, VT, WF, WDIR, WS, FLEX, REL, SPAWN, TB;
+let SI, SG, SB, SFQ, SPH, NS;                 // stars
+let gRow, GB, GC, GV, LITC;                   // ground band
+let CX, Y0, A, BT, BB, GY;                    // crown geometry (screen-height units)
+
+function setup() {
+  dpr = Math.max(1, Math.round(window.devicePixelRatio || 1));
+  W = innerWidth; H = innerHeight; AW = W / H;
+  cw = CELL || Math.max(6, Math.min(14, Math.round(W / 180)));
+  ch = Math.round(cw * 1.3);
+  cwp = cw * dpr; chp = ch * dpr;
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / ch); N = cols * rows;
+  CWH = cw / H; CHH = ch / H;
+  txt.width = cols * cwp; txt.height = rows * chp;
+  txt.style.width = cols * cw + "px"; txt.style.height = rows * ch + "px";
+  // glow source: one RGBA texel per cell. Halo = that at cell resolution; bloom = half resolution, blurred wider
+  gd = new Uint8ClampedArray(cols * rows * 4); GF = new Float32Array(cols * rows * 4);
+  haloC.width = cols; haloC.height = rows;
+  haloC.style.width = cols * cw + "px"; haloC.style.height = rows * ch + "px";
+  himg = hctx.createImageData(cols, rows);
+  bw = Math.ceil(cols / 2); bh = Math.ceil(rows / 2);
+  bloomC.width = bw; bloomC.height = bh;
+  bloomC.style.width = bw * 2 * cw + "px"; bloomC.style.height = bh * 2 * ch + "px";
+  bimg = bctx.createImageData(bw, bh);
+  leafC.width = txt.width; leafC.height = txt.height;
+  leafC.style.width = txt.style.width; leafC.style.height = txt.style.height;
+  lctx.clearRect(0, 0, leafC.width, leafC.height); nLR = 0;
+
+  // falling-leaf sprites: each glyph at each brightness with its glow baked in (canvas shadow, drawn once).
+  // Per frame a leaf is a single drawImage; nothing is blurred at run time.
+  LPAD = Math.round(cw * 1.3 * dpr); LSW = cwp + 2 * LPAD; LSH = chp + 2 * LPAD;
+  leafAtlas = document.createElement("canvas");
+  leafAtlas.width = FALLI.length * LSW; leafAtlas.height = LV * LSH;
+  {
+    const a = leafAtlas.getContext("2d");
+    a.font = `500 ${Math.round(cw * 1.5 * dpr)}px ui-monospace, Menlo, Monaco, monospace`;
+    a.textAlign = "center"; a.textBaseline = "middle";
+    for (let r = 0; r < LV; r++) {
+      const v = r / (LV - 1), c = ramp(PALS[P_LEAF], v), col = `rgb(${c[0]},${c[1]},${c[2]})`;
+      for (let k = 0; k < FALLI.length; k++) {
+        const x = k * LSW + LSW / 2, y = r * LSH + LSH / 2 + dpr * 0.5;
+        a.fillStyle = col;
+        a.shadowColor = `rgba(255,${150 + 60 * v | 0},${40 + 60 * v | 0},${0.35 + 0.6 * v})`;
+        a.shadowBlur = cw * 1.1 * dpr; a.fillText(FALLC[k], x, y);    // wide warm halo
+        a.shadowBlur = cw * 0.45 * dpr; a.fillText(FALLC[k], x, y);   // tight core glow
+        a.shadowColor = "transparent"; a.fillText(FALLC[k], x, y);    // crisp glyph on top
+      }
+    }
+  }
+  atlas = document.createElement("canvas");
+  atlas.width = NCH * cwp; atlas.height = PALS.length * LV * chp;
+  const a = atlas.getContext("2d");
+  a.font = `500 ${Math.round(cw * 1.5 * dpr)}px ui-monospace, Menlo, Monaco, monospace`;
+  a.textAlign = "center"; a.textBaseline = "middle";
+  for (let r = 0; r < PALS.length * LV; r++) {
+    const c = ramp(PALS[(r / LV) | 0], (r % LV) / (LV - 1));
+    a.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`;
+    for (let k = 0; k < NCH; k++) {
+      a.save(); a.beginPath(); a.rect(k * cwp, r * chp, cwp, chp); a.clip();
+      a.fillText(ALL[k], k * cwp + cwp / 2, r * chp + chp / 2 + dpr * 0.5);
+      a.restore();
+    }
+  }
+
+  H1 = new Float32Array(N); H2 = new Float32Array(N); H3 = new Float32Array(N);
+  for (let i = 0; i < N; i++) { H1[i] = hash(i, 0, 1); H2[i] = hash(i, 0, 2); H3[i] = hash(i, 0, 3); }
+  cur = new Int32Array(N); prev = new Int32Array(N).fill(-1);
+  ctx.clearRect(0, 0, txt.width, txt.height);
+
+  buildTree(); buildStars(); buildGround();
+  resetSim();
+}
+
+// ---------- the tree ----------
+function env(x, y) {                          // <1 inside the crown: a wide dome, peaked top, flat underside
+  const dx = Math.abs(x - CX) / A, dy = y < Y0 ? (Y0 - y) / BT : (y - Y0) / BB;
+  return Math.pow(dx, 2.1) + Math.pow(dy, y < Y0 ? 1.4 : 3);
+}
+function buildTree() {
+  const r = mulberry32(SEED ^ 0x7EE);
+  GY = 0.87; CX = AW / 2; Y0 = 0.47; BT = 0.38; BB = 0.16; A = Math.min(0.5, AW * 0.36);
+  const segs = [], blobs = [];
+  const seg = (x0, y0, x1, y1, r0, r1, trunk) => segs.push({ x0, y0, x1, y1, r0, r1, trunk });
+
+  // trunk with a root flare, then roots along the ground
+  const TOP = Y0 + BB * 0.75, NT = 10;
+  let px = CX, py = GY;
+  for (let k = 1; k <= NT; k++) {
+    const u0 = (k - 1) / NT, u1 = k / NT;
+    const nx = CX + 0.006 * Math.sin(k * 1.3 + r() * 2), ny = GY - (GY - TOP) * u1;
+    const rad = u => 0.032 - 0.01 * u + 0.045 * Math.pow(smooth(0.4, 0, u), 2);
+    seg(px, py, nx, ny, rad(u0), rad(u1), true); px = nx; py = ny;
+  }
+  for (const s of [-1, 1]) for (let k = 0; k < 3; k++) {
+    const L = 0.05 + 0.06 * r(), dy = 0.012 + 0.02 * r();
+    seg(CX + s * 0.03, GY - 0.015, CX + s * (0.05 + L), GY + dy, 0.012, 0.003, true);
+  }
+
+  function distToEnv(x, y, ang) {
+    const sx = Math.sin(ang), sy = -Math.cos(ang);
+    for (let d = 0; d < 1.6; d += 0.008) if (env(x + sx * d, y + sy * d) > 0.92) return d;
+    return 1.6;
+  }
+  const FR = [0.42, 0.5, 0.6, 0.85];
+  function limb(x, y, ang, rad, depth) {
+    const D = distToEnv(x, y, ang);
+    if (D < 0.03 || depth > 3) { blobs.push({ x, y, r: 0.04 + 0.02 * r() }); return; }
+    const len = D * FR[depth], steps = 3;
+    for (let s = 0; s < steps; s++) {
+      ang += (r() - 0.5) * 0.22 + 0.05 * Math.sign(ang) * depth;      // outer limbs droop a little: umbrella
+      const nx = x + Math.sin(ang) * len / steps, ny = y - Math.cos(ang) * len / steps;
+      const nr = rad * (1 - 0.3 * (s + 1) / steps);
+      seg(x, y, nx, ny, rad, nr, false);
+      x = nx; y = ny; rad = nr;
+      if (depth >= 1 && r() > 0.2) blobs.push({ x: x + (r() - 0.5) * 0.03, y: y + (r() - 0.5) * 0.02, r: 0.032 + 0.026 * r() });
+    }
+    if (depth >= 3) { blobs.push({ x, y, r: 0.045 + 0.02 * r() }); return; }
+    const n = 2 + (r() < 0.35 ? 1 : 0);
+    for (let c = 0; c < n; c++) limb(x, y, ang + 0.55 * (c - (n - 1) / 2) + (r() - 0.5) * 0.3, rad * 0.68, depth + 1);
+  }
+  const NL = 7;
+  for (let j = 0; j < NL; j++) {
+    const ang = -1.2 + 2.4 * (j + 0.5) / NL + (r() - 0.5) * 0.2;
+    const fy = TOP + 0.04 * Math.abs(ang) * r();
+    limb(CX + 0.015 * Math.sin(ang), fy, ang, 0.018, 0);
+  }
+  limb(CX, TOP, (r() - 0.5) * 0.15, 0.012, 1);                       // a leader to fill the peak
+
+  // ---- rasterise ----
+  CF = new Float32Array(N); HN = new Float32Array(N); SF = new Float32Array(N); VT = new Float32Array(N);
+  WF = new Float32Array(N); WDIR = new Uint8Array(N); WS = new Float32Array(N);
+  FLEX = new Float32Array(N); REL = new Float32Array(N);
+  const LIT = new Float32Array(N), LW = new Float32Array(N);
+  let bx0 = cols, by0 = rows, bx1 = 0, by1 = 0;
+  const grow = (x, y) => { if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; };
+
+  for (const b of blobs) {
+    const rx = b.r * 1.3, ry = b.r * 0.85;
+    const x0 = Math.max(0, Math.floor((b.x - rx) / CWH)), x1 = Math.min(cols - 1, Math.ceil((b.x + rx) / CWH));
+    const y0 = Math.max(0, Math.floor((b.y - ry) / CHH)), y1 = Math.min(rows - 1, Math.ceil((b.y + ry) / CHH));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const dx = ((x + 0.5) * CWH - b.x) / rx, dy = ((y + 0.5) * CHH - b.y) / ry, d2 = dx * dx + dy * dy;
+      if (d2 >= 1) continue;
+      const f = Math.pow(1 - d2, 1.5), i = y * cols + x;
+      CF[i] += 0.9 * f;
+      LIT[i] += f * (0.5 + 0.5 * (-0.55 * dx - 0.83 * dy)); LW[i] += f;
+      grow(x, y);
+    }
+  }
+  for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+    const X = (x + 0.5) * CWH, Y = (y + 0.5) * CHH, e = env(X, Y);
+    if (e < 1) { CF[i] += 0.6 * Math.sqrt(1 - e); grow(x, y); }
+    CF[i] = Math.min(1.6, CF[i] * smooth(1.25, 0.85, e + 0.25 * (vnoise(X * 9, Y * 9 + 40) - 0.5)));
+    HN[i] = 0.62 * vnoise(X * 10 + 5, Y * 13) + 0.38 * vnoise(X * 23, Y * 27 + 9);
+    const vert = clamp01((Y0 + BB - Y) / (BT + BB));
+    VT[i] = vert;
+    const lit = LW[i] > 0 ? LIT[i] / LW[i] : 0.4;
+    SF[i] = 0.16 + 0.44 * vert + 0.4 * lit;
+    REL[i] = Math.max(-1, Math.min(1, (X - CX) / A));
+    FLEX[i] = Math.pow(clamp01((GY - Y) / (GY - (Y0 - BT))), 1.7) * (0.65 + 0.35 * Math.abs(REL[i]));
+  }
+
+  for (const s of segs) {
+    const ax = s.x0 * H, ay = s.y0 * H, bx = s.x1 * H, by = s.y1 * H;
+    const vx = bx - ax, vy = by - ay, L2 = vx * vx + vy * vy || 1, L = Math.sqrt(L2);
+    const ang = Math.atan2(vy < 0 ? vx : -vx, vy < 0 ? -vy : vy);        // 0 = vertical, + = leans right going up
+    const dir = Math.abs(ang) < 0.32 ? 0 : Math.abs(ang) > 1.25 ? 3 : ang > 0 ? 1 : 2;
+    const R = Math.max(s.r0, s.r1) * H + cw;
+    const x0 = Math.max(0, Math.floor((Math.min(ax, bx) - R) / cw)), x1 = Math.min(cols - 1, Math.ceil((Math.max(ax, bx) + R) / cw));
+    const y0 = Math.max(0, Math.floor((Math.min(ay, by) - R) / ch)), y1 = Math.min(rows - 1, Math.ceil((Math.max(ay, by) + R) / ch));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const px = (x + 0.5) * cw, py = (y + 0.5) * ch;
+      const t = clamp01(((px - ax) * vx + (py - ay) * vy) / L2);
+      const qx = px - (ax + vx * t), qy = py - (ay + vy * t), d = Math.hypot(qx, qy);
+      const rr = (s.r0 + (s.r1 - s.r0) * t) * H;
+      const cov = clamp01((rr + 0.4 * cw - d) / (0.8 * cw));
+      const i = y * cols + x;
+      if (cov <= WF[i]) continue;
+      WF[i] = cov; WDIR[i] = s.trunk && rr > cw ? 4 : dir;
+      WS[i] = clamp01(0.5 + 0.42 * (-0.8 * qx - 0.6 * qy) / Math.max(rr, cw * 0.5));
+      grow(x, y);
+    }
+  }
+  const M = 4;
+  TB = { x0: Math.max(0, bx0 - M), x1: Math.min(cols - 1, bx1 + M), y0: Math.max(0, by0 - M), y1: Math.min(rows - 1, by1 + 1) };
+
+  const sp = [];
+  for (let i = 0; i < N; i++) if (CF[i] > 0.55 && HN[i] > 0.36 && VT[i] < 0.65) sp.push(i);
+  SPAWN = Int32Array.from(sp.length ? sp : [((Y0 / CHH) | 0) * cols + ((CX / CWH) | 0)]);
+}
+
+function buildStars() {
+  const si = [], sg = [], sb = [], sf = [], sp = [];
+  const gy = Math.floor(GY / CHH);
+  for (let y = 0; y < gy - 1; y++) for (let x = 0; x < cols; x++) {
+    const i = y * cols + x;
+    if (H1[i] > 0.055 * (1 - 0.6 * y / gy)) continue;                 // thinner toward the horizon
+    if (env((x + 0.5) * CWH, (y + 0.5) * CHH) < 1.1 || WF[i] > 0) continue;
+    const k = H2[i];
+    si.push(i);
+    sg.push(CI[k < 0.6 ? "·" : k < 0.8 ? "." : k < 0.95 ? "+" : "*"]);
+    sb.push(k < 0.8 ? 0.25 + 0.3 * H3[i] : 0.55 + 0.45 * H3[i]);
+    sf.push(0.4 + 2.2 * hash(i, 0, 9));
+    sp.push(hash(i, 0, 10) * 100);
+  }
+  SI = Int32Array.from(si); SG = Int16Array.from(sg); SB = Float32Array.from(sb);
+  SFQ = Float32Array.from(sf); SPH = Float32Array.from(sp); NS = si.length;
+}
+
+function buildGround() {
+  gRow = Math.round(GY / CHH); GB = Math.max(3, Math.min(5, rows - gRow));
+  GC = new Uint8Array(cols * GB); GV = new Uint8Array(cols * GB); LITC = new Int32Array(cols * GB);
+  for (let r = 0; r < GB; r++) for (let x = 0; x < cols; x++) {
+    const k = r * cols + x, y = gRow + r; if (y >= rows) continue;
+    const i = y * cols + x;
+    const dens = (r === 0 ? 0.5 : r === GB - 1 ? 0.25 : 0.6) * (0.7 + 0.3 * vnoise(x * 0.08, r * 3));
+    if (H1[i] < dens) LITC[k] = code(P_SOIL, 0.22 + 0.3 * H2[i] * (1 - r / GB), SOILI[(H3[i] * SOILI.length) | 0]);
+  }
+}
+
+// ---------- wind ("breeze") ----------
+// A slow base breeze, plus gusts scheduled by hash: each gust is a front that crosses the screen, so the
+// near side of the crown moves before the far side and leaves on the ground scatter in a wave.
+const GS = 8;                                  // one possible gust per 8 s slot
+let windCol = new Float32Array(1), GA = new Float64Array(1), gusts = [];
+const dirAt = t => Math.tanh(4 * (vnoise(t * 0.006, 11.3) - 0.5) * 2 + 1.2);
+function updateWind(t, dt) {
+  if (windCol.length !== cols) { windCol = new Float32Array(cols); GA = new Float64Array(cols); }
+  const base = WINDK * (0.22 + 0.32 * (vnoise(t * 0.035, 3.7) - 0.5) + 0.06 * Math.sin(t * 0.21)) * dirAt(t);
+  gusts.length = 0;
+  for (let k = Math.floor((t - 16) / GS); k <= Math.floor(t / GS); k++) {
+    const forced = GUST && k === Math.floor((PRE + 3) / GS);
+    if (!forced && hash(k, 0, 91) > 0.42) continue;
+    const big = forced || hash(k, 2, 91) < 0.08;
+    const amp = WINDK * (big ? 1.7 : 0.45 + 0.9 * hash(k, 1, 91) ** 2);
+    const t0 = forced ? PRE + 3 : k * GS + hash(k, 3, 91) * GS * 0.7;
+    gusts.push({ amp, t0, dir: dirAt(t0) >= 0 ? 1 : -1, dur: 2.5 + 3 * hash(k, 4, 91) });
+  }
+  for (let x = 0; x < cols; x++) {
+    const X = (x + 0.5) * CWH;
+    let w = base;
+    for (const g of gusts) {
+      const tau = t - g.t0 - (g.dir > 0 ? X : AW - X) / 0.9;
+      if (tau > 0) w += g.dir * g.amp * (1 - Math.exp(-tau / 0.6)) * Math.exp(-tau / g.dur);
+    }
+    w += 0.2 * (vnoise(X * 2 - t * 0.8, t * 0.5) - 0.5) * (0.3 + Math.abs(w));
+    windCol[x] = w;
+    GA[x] += (0.12 + 0.9 * Math.abs(w)) * dt;    // "glimmer clock": leaves swap glyphs faster in wind
+  }
+}
+const windAt = X => windCol[Math.max(0, Math.min(cols - 1, (X / CWH) | 0))];
+
+// ---------- crown sway: three damped springs (left, centre, right) at incommensurate frequencies ----------
+const osc = [{ f: 0.27, x: 0, v: 0 }, { f: 0.31, x: 0, v: 0 }, { f: 0.37, x: 0, v: 0 }];
+function updateSway(t, dt) {
+  for (let k = 0; k < 3; k++) {
+    const o = osc[k], w = windAt(CX + (k - 1) * A * 0.6), om = 2 * Math.PI * o.f;
+    const target = 0.9 * w + 0.25 * (vnoise(t * 0.6, k * 7 + 3) - 0.5);   // in cells at the crown top
+    o.v += (om * om * (target - o.x) - 2 * 0.12 * om * o.v) * dt;
+    o.x += o.v * dt;
+  }
+}
+
+// ---------- falling leaves & the ground ----------
+const MAXP = 600;
+const P = { st: new Uint8Array(MAXP), x: new Float32Array(MAXP), y: new Float32Array(MAXP), sp: new Float32Array(MAXP),
+  ph: new Float32Array(MAXP), fr: new Float32Array(MAXP), sw: new Float32Array(MAXP), dr: new Float32Array(MAXP),
+  b: new Float32Array(MAXP), land: new Uint8Array(MAXP), id: new Uint32Array(MAXP) };
+const free = []; let nextId = 1, shedAcc = 0, active = 0;
+function resetSim() {
+  M.on.fill(0);
+  P.st.fill(0); free.length = 0; for (let i = MAXP - 1; i >= 0; i--) free.push(i);
+  osc.forEach(o => { o.x = o.v = 0; });
+  windCol = new Float32Array(cols); GA = new Float64Array(cols);
+  // the ground starts with a settled scatter under the crown; the warm-up adds the rest
+  rng = mulberry32(SEED ^ 0xC0FFEE);
+  for (let r = 0; r < GB; r++) for (let x = 0; x < cols; x++) {
+    const X = (x + 0.5) * CWH, p = 0.45 * Math.exp(-(((X - CX) / (A * 0.75)) ** 2));
+    if (rng() < p) { GC[r * cols + x] = 1 + (rng() < 0.3 ? 1 : 0); GV[r * cols + x] = (rng() * 255) | 0; }
+  }
+}
+function spawn(x, y, state) {
+  if (!free.length) return -1;
+  const k = free.pop();
+  P.st[k] = state; P.x[k] = x; P.y[k] = y;
+  P.sp[k] = 0.03 + 0.03 * rng();              // screen heights per second: slow, papery
+  P.ph[k] = rng() * 6.28; P.fr[k] = 2 * Math.PI * (0.35 + 0.5 * rng());
+  P.sw[k] = 0.03 + 0.04 * rng(); P.dr[k] = 0.6 + 0.8 * rng();
+  P.b[k] = 0.5 + 0.5 * rng(); P.id[k] = nextId++;
+  P.land[k] = Math.min(GB - 1, (Math.pow(rng(), 0.8) * GB) | 0);
+  return k;
+}
+function settle(k) {
+  const x = (P.x[k] / CWH) | 0, r = P.land[k];
+  if (x >= 0 && x < cols) { const g = r * cols + x; if (GC[g] < 6) GC[g]++; GV[g] = (GV[g] + 1 + (P.id[k] & 7)) & 255; }
+  P.st[k] = 0; free.push(k);
+}
+// ---------- meteors: showers scheduled by hash (a 75 s slot may hold one), plus the odd lone meteor ----------
+// A shower's meteors share one radiant, so they all streak the same way, like a real shower.
+const MSLOT = 75, LSLOT = 23, MAXM = 32, METEOR = Q.get("meteor") === "1";
+const M = { on: new Uint8Array(MAXM), x: new Float32Array(MAXM), y: new Float32Array(MAXM), dx: new Float32Array(MAXM),
+  dy: new Float32Array(MAXM), v: new Float32Array(MAXM), age: new Float32Array(MAXM), life: new Float32Array(MAXM),
+  len: new Float32Array(MAXM), b: new Float32Array(MAXM) };
+function launch(ang, seedA, seedB) {
+  let k = 0; while (k < MAXM && M.on[k]) k++; if (k === MAXM) return;
+  const h = i => hash(seedA, seedB, 300 + i);
+  M.on[k] = 1; M.dx[k] = Math.cos(ang); M.dy[k] = Math.sin(ang);
+  M.x[k] = (0.05 + 0.9 * h(0)) * AW; M.y[k] = 0.02 + 0.2 * h(1);
+  M.v[k] = 0.65 + 0.45 * h(2); M.life[k] = 0.6 + 0.6 * h(3); M.age[k] = 0;
+  M.len[k] = 0.14 + 0.14 * h(4); M.b[k] = 0.8 + 0.2 * h(5);
+}
+function meteorEvents(t0, t1) {               // fire every scheduled meteor whose time falls in (t0, t1]
+  for (let k = Math.floor((t0 - 20) / MSLOT); k <= Math.floor(t1 / MSLOT); k++) {
+    const forced = METEOR && k === Math.floor((PRE + 2) / MSLOT);
+    if (!forced && hash(k, 0, 201) > 0.4) continue;
+    const start = forced ? PRE + 2 : k * MSLOT + hash(k, 1, 201) * 45, dur = 6 + 9 * hash(k, 2, 201);
+    const count = 6 + ((20 * hash(k, 3, 201)) | 0), side = hash(k, 4, 201) < 0.5 ? 1 : -1;
+    const ang = side > 0 ? 0.18 + 0.3 * hash(k, 5, 201) : Math.PI - 0.18 - 0.3 * hash(k, 5, 201);
+    for (let i = 0; i < count; i++) {
+      const ts = start + dur * hash(k, i, 202);
+      if (ts > t0 && ts <= t1) launch(ang + 0.12 * (hash(k, i, 203) - 0.5), k, i);
+    }
+  }
+  for (let k = Math.floor(t0 / LSLOT); k <= Math.floor(t1 / LSLOT); k++) {
+    if (hash(k, 0, 211) > 0.3) continue;
+    const ts = k * LSLOT + hash(k, 1, 211) * LSLOT;
+    if (ts > t0 && ts <= t1) launch(hash(k, 2, 211) < 0.5 ? 0.18 + 0.35 * hash(k, 3, 211) : Math.PI - 0.18 - 0.35 * hash(k, 3, 211), k + 9999, 0);
+  }
+}
+function updateMeteors(t, dt) {
+  meteorEvents(t - dt, t);
+  for (let k = 0; k < MAXM; k++) {
+    if (!M.on[k]) continue;
+    M.age[k] += dt; M.x[k] += M.dx[k] * M.v[k] * dt; M.y[k] += M.dy[k] * M.v[k] * dt;
+    if (M.age[k] > M.life[k] + 0.3) M.on[k] = 0;
+  }
+}
+const METI = idx(METC);
+function drawMeteors() {                       // head + tail of thinning glyphs, into the sky behind the tree
+  const step = Math.min(CWH, CHH) * 0.6, skyRow = gRow - 1;
+  for (let k = 0; k < MAXM; k++) {
+    if (!M.on[k]) continue;
+    const age = M.age[k], life = M.life[k];
+    const env = smooth(0, 0.08, age) * (1 - smooth(life * 0.55, life + 0.3, age)) * M.b[k];
+    if (env < 0.02) continue;
+    const len = M.len[k] * smooth(0, 0.25, age);                 // the tail grows in as it accelerates into view
+    for (let s = 0; s <= len; s += step) {
+      const f = 1 - s / len, x = ((M.x[k] - M.dx[k] * s) / CWH) | 0, y = ((M.y[k] - M.dy[k] * s) / CHH) | 0;
+      if (x < 0 || x >= cols || y < 0 || y >= skyRow) continue;
+      const b = env * Math.pow(f, 1.4) * smooth(0.6, 0.38, y * CHH), i = y * cols + x, gi = i * 4;   // burns out before mid-sky
+      if (b < 0.04) continue;
+      cur[i] = code(P_STAR, Math.min(1, 0.45 + 0.7 * b), METI[Math.min(METI.length - 1, (Math.sqrt(b) * METI.length) | 0)]);
+      gd[gi] = 225; gd[gi + 1] = 232; gd[gi + 2] = 255; gd[gi + 3] = Math.max(gd[gi + 3], 255 * b);
+    }
+  }
+}
+
+function physics(t, dt) {
+  updateMeteors(t, dt);
+  updateWind(t, dt); updateSway(t, dt);
+  // falling: shedding rises with the square of the wind at the crown
+  const wc = Math.abs(windAt(CX));
+  shedAcc += (11 + 30 * Math.pow(Math.max(0, wc - 0.3), 1.5)) * dt;
+  while (shedAcc >= 1) {
+    shedAcc--;
+    const i = SPAWN[(rng() * SPAWN.length) | 0], x = i % cols, y = (i / cols) | 0;
+    spawn((x + 0.5 + osc[1].x * FLEX[i]) * CWH, (y + 0.5) * CHH, 1);
+  }
+  // leaves blown in from trees off-screen during strong wind
+  const we = windCol[windCol[0] > 0 ? 0 : cols - 1];
+  if (Math.abs(we) > 0.7 && rng() < (Math.abs(we) - 0.7) * 2 * dt) spawn(we > 0 ? -0.01 : AW + 0.01, 0.15 + 0.5 * rng(), 1);
+
+  active = 0;
+  for (let k = 0; k < MAXP; k++) {
+    const st = P.st[k]; if (!st) continue;
+    active++;
+    const w = windAt(P.x[k]);
+    if (st === 1) {                            // airborne: pendulum swing + drift; edge-on falls faster
+      P.ph[k] += P.fr[k] * dt;
+      const s = Math.sin(P.ph[k]);
+      P.x[k] += (w * 0.07 * P.dr[k] + P.sw[k] * Math.cos(P.ph[k])) * dt;
+      P.y[k] += P.sp[k] * (0.55 + 0.45 * Math.abs(s)) * dt;
+      if (P.y[k] >= (gRow + P.land[k] + 0.5) * CHH) settle(k);
+    } else {                                   // skittering along the ground in a gust
+      P.ph[k] += 12 * dt;
+      P.x[k] += w * 0.13 * P.dr[k] * dt;
+      if (Math.abs(w) < 0.42) settle(k);
+    }
+    if (P.st[k] && (P.x[k] < -0.03 || P.x[k] > AW + 0.03)) { P.st[k] = 0; free.push(k); }
+  }
+  // ground: old leaves fade, gusts lift them ("drift")
+  for (let r = 0; r < GB; r++) for (let x = 0; x < cols; x++) {
+    const g = r * cols + x, c = GC[g]; if (!c) continue;
+    if (rng() < dt * c / 140) { GC[g]--; continue; }
+    const w = Math.abs(windCol[x]);
+    if (w > 0.62 && rng() < (w - 0.62) * 0.9 * dt * c) {
+      const k = spawn((x + 0.5) * CWH, (gRow + r + 0.5) * CHH, 2);
+      if (k >= 0) { P.land[k] = r; GC[g]--; }
+    }
+  }
+}
+
+// ---------- compose a frame into cur[] (one int per cell) and the glow image ----------
+let hlX = 0, hlY = 0;
+function compose(t, dt) {
+  cur.fill(0); gd.fill(0);
+
+  for (let k = 0; k < NS; k++) {               // stars: two incommensurate sines per star
+    const i = SI[k], f = SFQ[k], p = SPH[k];
+    let b = 0.5 + 0.3 * Math.sin(t * f + p) + 0.2 * Math.sin(t * f * 1.618 + p * 2.3);
+    b = SB[k] * b * b * 1.4;
+    cur[i] = code(P_STAR, b, SG[k]);
+    { const gi = i * 4; gd[gi] = 215; gd[gi + 1] = 220; gd[gi + 2] = 245; gd[gi + 3] = (SB[k] > 0.5 ? 230 : 70) * b; }
+  }
+
+  drawMeteors();
+
+  for (let r = 0; r < GB; r++) {               // ground
+    const y = gRow + r; if (y >= rows) break;
+    for (let x = 0; x < cols; x++) {
+      const g = r * cols + x, i = y * cols + x, c = GC[g];
+      if (c) {
+        const b = 0.3 + 0.09 * Math.min(c, 4) + 0.12 * H1[i] - 0.05 * r;
+        cur[i] = code(P_LEAF, b, FALLI[(hash(g, GV[g], 5) * FALLI.length) | 0]);
+        const gi = i * 4; gd[gi] = 255; gd[gi + 1] = 140; gd[gi + 2] = 35; gd[gi + 3] = 60 * b;
+      } else cur[i] = LITC[g];
+    }
+  }
+
+  // tree: every cell samples the rasterised fields at a swayed position
+  hlX += (0.02 + 0.03 * windAt(CX)) * dt; hlY -= 0.008 * dt;
+  const oL = osc[0].x, oC = osc[1].x, oR = osc[2].x, cm = cols - 1.001, rm = rows - 1.001;
+  for (let y = TB.y0; y <= TB.y1; y++) {
+    for (let x = TB.x0; x <= TB.x1; x++) {
+      const i = y * cols + x, fl = FLEX[i], rel = REL[i], wl = windCol[x];
+      const o = rel < 0 ? oC * (1 + rel) - oL * rel : oC * (1 - rel) + oR * rel;
+      const flut = 0.9 * Math.abs(wl) * (vnoise(x * 0.35 + t * 1.3, y * 0.5) - 0.5);
+      const dx = (o + flut) * fl, dy = -Math.abs(dx) * 0.15 * fl;
+      let fx = x - dx, fy = y - dy;
+      fx = fx < 0 ? 0 : fx > cm ? cm : fx; fy = fy < 0 ? 0 : fy > rm ? rm : fy;
+      const ix = fx | 0, iy = fy | 0, ux = fx - ix, uy = fy - iy, j = iy * cols + ix;
+      const si = j + (uy < 0.5 ? 0 : cols) + (ux < 0.5 ? 0 : 1);
+      const gi = i * 4;
+
+      // leaves: density x (static holes + a slow breathing that opens and closes them)
+      let c = (CF[j] * (1 - ux) + CF[j + 1] * ux) * (1 - uy) + (CF[j + cols] * (1 - ux) + CF[j + cols + 1] * ux) * uy;
+      if (c > 0.05) {
+        const br = 0.16 * (vnoise(fx * 0.12 + t * 0.05, fy * 0.18 - t * 0.03) - 0.5);
+        c *= smooth(0.27, 0.42, HN[si] + br);
+        if (c > 0.12 + 0.55 * H1[si]) {
+          const ge = GA[x] * (0.35 + H2[si]) + H3[si] * 13, ep = Math.floor(ge);   // glimmer: swap glyph each epoch
+          const fade = 0.7 + 0.3 * Math.sin(Math.PI * (ge - ep));                // ...through a dim moment
+          const g = hash(si, ep, 3);
+          const hl = smooth(0.55, 0.85, vnoise(fx * 0.07 + hlX, fy * 0.1 + hlY)) * (0.25 + 0.75 * VT[si]);
+          const b = clamp01((SF[si] * 0.85 + (g - 0.5) * 0.28) * fade + hl * 0.85);
+          const heavy = hash(si, ep, 4) < 0.12 + 0.55 * b * b;
+          const ci = heavy ? LHI[(g * LHI.length) | 0] : LLI[(g * LLI.length) | 0];
+          cur[i] = code(P_LEAF, b, ci);
+          gd[gi] = 255; gd[gi + 1] = 120 + 85 * b + 35 * hl; gd[gi + 2] = 20 + 50 * b + 110 * hl; gd[gi + 3] = 18 + 52 * b + 55 * hl;
+          continue;
+        }
+      }
+      // wood: grain glyphs follow the branch direction
+      const w = (WF[j] * (1 - ux) + WF[j + 1] * ux) * (1 - uy) + (WF[j + cols] * (1 - ux) + WF[j + cols + 1] * ux) * uy;
+      if (w > 0.25 + 0.4 * H2[si]) {
+        const d = WDIR[si], h = hash(si, Math.floor(GA[x] * 0.04 + H3[si] * 5), 6);
+        let ci;
+        if (h < 0.1) ci = WXI[(h * 10 * WXI.length) | 0];
+        else if (d === 4) ci = h < 0.62 ? WVI[(h * 99) % WVI.length | 0] : h < 0.8 ? WRI[0] : WLI[0];   // trunk
+        else ci = (d === 0 ? WVI : d === 1 ? WRI : d === 2 ? WLI : WHI)[(h * 97 | 0) % 2];
+        const b = WS[si] * (0.45 + 0.5 * w) * (0.85 + 0.3 * H1[si]);
+        cur[i] = code(P_WOOD, b, ci);
+        gd[gi] = 200; gd[gi + 1] = 120; gd[gi + 2] = 40; gd[gi + 3] = 14 * b;
+      }
+    }
+  }
+
+
+}
+
+// ---------- draw only the cells that changed ----------
+let dirty = 0;
+function blit() {
+  dirty = 0;
+  for (let i = 0; i < N; i++) {
+    const c = cur[i];
+    if (c === prev[i]) continue;
+    prev[i] = c; dirty++;
+    const x = i % cols, y = (i / cols) | 0;
+    ctx.clearRect(x * cwp, y * chp, cwp, chp);
+    if (c) { const k = c - 1; ctx.drawImage(atlas, (k % NCH) * cwp, ((k / NCH) | 0) * chp, cwp, chp, x * cwp, y * chp, cwp, chp); }
+  }
+  drawLeaves();
+  // glow eases toward its target instead of jumping, so blooms swell and fade
+  const kg = 1 - Math.exp(-glowDt / 0.14), n4 = N * 4, hd = himg.data;
+  for (let i = 0; i < n4; i++) { const v = GF[i] + (gd[i] - GF[i]) * kg; GF[i] = v; hd[i] = v; }
+  drawBloom(hd);                               // from the eased glow, before the halo blur
+  blurGlow(hd, cols, rows, 1);
+  hctx.putImageData(himg, 0, 0);
+}
+
+// wide bloom: average 2x2 cells (alpha-weighted, boosted), then a wider blur on the quarter-size image
+function drawBloom(src) {
+  const d = bimg.data;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let v = 0; v < 2; v++) {
+      const yy = 2 * y + v; if (yy >= rows) break;
+      for (let u = 0; u < 2; u++) {
+        const xx = 2 * x + u; if (xx >= cols) break;
+        const o = (yy * cols + xx) * 4, w = src[o + 3];
+        r += src[o] * w; g += src[o + 1] * w; b += src[o + 2] * w; a += w;
+      }
+    }
+    const o = (y * bw + x) * 4;
+    if (a > 0) { d[o] = r / a; d[o + 1] = g / a; d[o + 2] = b / a; d[o + 3] = Math.min(95, a * 0.32) * BLOOMK; } else d[o + 3] = 0;   // capped: highlights can't blow out
+  }
+  blurGlow(d, bw, bh, 2);
+  bctx.putImageData(bimg, 0, 0);
+}
+
+let glowDt = 1 / 30;
+const BLOOMK = Q.has("glow") ? +Q.get("glow") : 1;   // ?glow=1.5 for more
+
+// ---------- falling leaves at sub-pixel positions (smooth motion; only their old rects are cleared) ----------
+let LR = new Float32Array(MAXP * 2), nLR = 0;
+function drawLeaves() {
+  for (let r = 0; r < nLR; r++) lctx.clearRect(LR[2 * r] - 1, LR[2 * r + 1] - 1, LSW + 2, LSH + 2);
+  nLR = 0;
+  const s = H * dpr;
+  for (let k = 0; k < MAXP; k++) {
+    if (!P.st[k]) continue;
+    const ph = P.ph[k], face = Math.abs(Math.sin(ph));                 // tumbling: bright face-on, dim edge-on
+    const b = P.b[k] * (0.55 + 0.45 * face) * (P.st[k] === 2 ? 0.8 : 1);
+    if (b < 0.03) continue;
+    const li = (hash(P.id[k], Math.floor(ph / Math.PI), 8) * FALLI.length) | 0, lv = Math.min(LV - 1, (b * (LV - 1) + 0.5) | 0);
+    const px = Math.round(P.x[k] * s - LSW / 2), py = Math.round(P.y[k] * s - LSH / 2);
+    lctx.drawImage(leafAtlas, li * LSW, lv * LSH, LSW, LSH, px, py, LSW, LSH);
+    LR[2 * nLR] = px; LR[2 * nLR + 1] = py; nLR++;
+  }
+}
+
+
+// blur the tiny glow images in JS instead of a full-screen CSS filter.
+// Two box passes each way (close to a gaussian); all four channels ride one sliding window, and edge
+// clamping costs two index computations per pixel rather than per channel.
+const tmps = new Map();
+function hpass(a, b, w, h, r) {
+  const inv = 1 / (2 * r + 1);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (let x = -r; x <= r; x++) { const o = (row + (x < 0 ? 0 : x >= w ? w - 1 : x)) * 4; s0 += a[o]; s1 += a[o + 1]; s2 += a[o + 2]; s3 += a[o + 3]; }
+    for (let x = 0; x < w; x++) {
+      const o = (row + x) * 4;
+      b[o] = s0 * inv; b[o + 1] = s1 * inv; b[o + 2] = s2 * inv; b[o + 3] = s3 * inv;
+      const xa = x + r + 1, xs = x - r;
+      const ao = (row + (xa >= w ? w - 1 : xa)) * 4, so = (row + (xs < 0 ? 0 : xs)) * 4;
+      s0 += a[ao] - a[so]; s1 += a[ao + 1] - a[so + 1]; s2 += a[ao + 2] - a[so + 2]; s3 += a[ao + 3] - a[so + 3];
+    }
+  }
+}
+function vpass(a, b, w, h, r) {
+  const inv = 1 / (2 * r + 1);
+  for (let x = 0; x < w; x++) {
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (let y = -r; y <= r; y++) { const o = ((y < 0 ? 0 : y >= h ? h - 1 : y) * w + x) * 4; s0 += a[o]; s1 += a[o + 1]; s2 += a[o + 2]; s3 += a[o + 3]; }
+    for (let y = 0; y < h; y++) {
+      const o = (y * w + x) * 4;
+      b[o] = s0 * inv; b[o + 1] = s1 * inv; b[o + 2] = s2 * inv; b[o + 3] = s3 * inv;
+      const ya = y + r + 1, ys = y - r;
+      const ao = ((ya >= h ? h - 1 : ya) * w + x) * 4, so = ((ys < 0 ? 0 : ys) * w + x) * 4;
+      s0 += a[ao] - a[so]; s1 += a[ao + 1] - a[so + 1]; s2 += a[ao + 2] - a[so + 2]; s3 += a[ao + 3] - a[so + 3];
+    }
+  }
+}
+function blurGlow(d, w, h, r) {
+  const n = w * h * 4;
+  let T = tmps.get(n); if (!T) tmps.set(n, T = [new Float32Array(n), new Float32Array(n)]);
+  const [A, B] = T;
+  for (let i = 0; i < n; i += 4) { const k = d[i + 3] / 255; A[i] = d[i] * k; A[i + 1] = d[i + 1] * k; A[i + 2] = d[i + 2] * k; A[i + 3] = d[i + 3]; }
+  hpass(A, B, w, h, r); vpass(B, A, w, h, r); hpass(A, B, w, h, r); vpass(B, A, w, h, r);
+  for (let i = 0; i < n; i += 4) {
+    const a = A[i + 3];
+    if (a > 0.5) { const k = 255 / a; d[i] = A[i] * k; d[i + 1] = A[i + 1] * k; d[i + 2] = A[i + 2] * k; d[i + 3] = a; } else d[i + 3] = 0;
+  }
+}
+
+// ---------- loop, pause/resume (time freezes while paused) ----------
+let t0 = performance.now(), last = 0, lastT = null, avg = 4;
+let nativePaused = false, looping = false, pausedAt = null;
+function warm(upTo) {                          // simulate without drawing, so the ground is already settled
+  for (let t = 0; t < upTo; t += 0.05) physics(t, 0.05);
+  lastT = upTo;
+}
+function render(now) {
+  if (STILL === null) {
+    if (nativePaused || document.hidden) { looping = false; return; }
+    requestAnimationFrame(render);
+    if (now - last < 1000 / FPS - 2) return;
+    last = now;
+  }
+  const tS = performance.now();
+  const t = STILL !== null ? STILL : (now - t0) / 1000 * SPEED + PRE;
+  let dt = Math.min(0.1, Math.max(0, t - lastT)); lastT = t;
+  for (; dt > 0.05; dt -= 0.05) physics(t, 0.05);
+  physics(t, dt);
+  glowDt = STILL !== null ? 1 : Math.max(dt, 1 / 120);
+  compose(t, dt);
+  blit();
+  if (HUD) {
+    avg = avg * 0.95 + (performance.now() - tS) * 0.05;
+    hud.textContent = `${cols}×${rows} cells · ${avg.toFixed(2)} ms/frame · ${dirty} redrawn · ${active} leaves · ${M.on.reduce((n, v) => n + v, 0)} meteors · wind ${windAt(CX).toFixed(2)} · seed ${SEED}`;
+  }
+}
+function applyPause() {
+  const p = nativePaused || document.hidden;
+  if (p && pausedAt === null) pausedAt = performance.now();
+  if (!p && pausedAt !== null) { t0 += performance.now() - pausedAt; pausedAt = null; }
+  if (!p && !looping && STILL === null) { looping = true; requestAnimationFrame(render); }
+}
+window.ginkgo = {
+  pause(p) { nativePaused = !!p; applyPause(); },
+  setFps(f) { FPS = Math.max(5, Math.min(60, +f || FPS)); },
+  renderAt(sec) { STILL = sec; render(0); },
+};
+document.addEventListener("visibilitychange", applyPause);
+
+const BENCH = +Q.get("bench") || 0;          // ?bench=300: time 300 steady-state frames, report in the HUD
+function bench(nf) {
+  let tc = 0, tb = 0, dsum = 0;
+  for (let f = 0; f < nf; f++) {
+    const t = PRE + f / 30;
+    physics(t, 1 / 30);
+    const a = performance.now(); compose(t, 1 / 30); const b = performance.now(); blit(); const c = performance.now();
+    if (f > 10) { tc += b - a; tb += c - b; dsum += dirty; }
+  }
+  const k = nf - 11;
+  hud.style.display = "block";
+  hud.textContent = `bench ${cols}×${rows}: physics+compose ${(tc / k).toFixed(2)} ms · blit ${(tb / k).toFixed(2)} ms · ${(dsum / k) | 0} of ${N} cells redrawn/frame · ${active} leaves`;
+}
+function start() {
+  setup();
+  if (BENCH) { warm(PRE); bench(BENCH); return; }
+  warm(STILL !== null ? STILL : PRE);
+  t0 = performance.now();
+  if (STILL !== null) render(0); else if (!looping) { looping = true; requestAnimationFrame(render); }
+}
+addEventListener("resize", () => { clearTimeout(start.tm); start.tm = setTimeout(start, 150); });
+start();
+</script>
+</body>
+</html>

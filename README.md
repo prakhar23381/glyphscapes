@@ -18,6 +18,14 @@ A cyberpunk Toronto at night. Layers of hazy towers rise toward a downtown clust
 
 [Still image](skyline/preview.png) · [Details](skyline/README.md) · [Open the page](skyline/index.html)
 
+## Ginkgo
+
+![Ginkgo](ginkgo/preview.gif)
+
+A ginkgo tree in autumn under a starry sky. Its crown of glowing gold letters sways and shimmers in gusts of wind, and leaves tumble down and pile up on the ground until the next gust scatters them. Now and then a meteor shower streaks across the sky. Gusts and showers are scheduled by a seeded hash, so the scene feels random but never repeats. *(The GIF is set to show a gust and a meteor shower.)*
+
+[Still image](ginkgo/preview.png) · [Details](ginkgo/README.md) · [Open the page](ginkgo/index.html)
+
 ## Using them as wallpapers
 
 Install [Backdrop](https://github.com/prakhar23381/backdrop) and point it at a clone of this repo (**More → Add Folder of Wallpapers…**). Every folder here then appears in its menu, and one click switches your desktop, screen saver and lock screen.
